@@ -1,5 +1,6 @@
 import { type ChangeEvent, useEffect, useRef, useState } from 'react'
-import { inspectLocalSqlite } from './sqlite/localSqlite'
+import { inspectLocalSqlite, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
+import { clearRemoteDbCache, DB_API_URL, inspectRemoteDb } from './api/dbApi'
 
 type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'setari'
 type SortColumn = 'date' | 'value'
@@ -10,6 +11,9 @@ const DEFAULT_TRANSACTIONS_PAGE_SIZE = 100
 const DATE_ONLY_FORMATTER = new Intl.DateTimeFormat('ro-RO')
 const DEFAULT_REMOTE_DB_URL = (import.meta.env.VITE_DEFAULT_DB_URL ?? '').trim()
 const DEFAULT_REMOTE_DB_NAME = (import.meta.env.VITE_DEFAULT_DB_NAME ?? 'default-drive.db').trim()
+// Auto-connect to db-api on startup (set VITE_DB_API_AUTOCONNECT=false to use Google Drive default instead).
+const DB_API_AUTOCONNECT = String(import.meta.env.VITE_DB_API_AUTOCONNECT ?? 'true').trim().toLowerCase() !== 'false'
+const DB_API_SOURCE_NAME = 'API db-api'
 const VALUE_SUM_FORMATTER = new Intl.NumberFormat('ro-RO', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
@@ -152,6 +156,7 @@ function App() {
   const [dbInfoMessage, setDbInfoMessage] = useState('Nicio baza SQLite incarcata.')
   const [dbTables, setDbTables] = useState<string[]>([])
   const [selectedDbFile, setSelectedDbFile] = useState<File | null>(null)
+  const [isRemoteSource, setIsRemoteSource] = useState(false)
   const [transactionsColumns, setTransactionsColumns] = useState<string[]>([])
   const [transactionsRows, setTransactionsRows] = useState<string[][]>([])
   const [transactionsOrderedBy, setTransactionsOrderedBy] = useState('')
@@ -180,11 +185,36 @@ function App() {
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc')
   const [transactionsOffset, setTransactionsOffset] = useState(0)
   const [transactionsTotalRows, setTransactionsTotalRows] = useState(0)
+  // Remote API only (server-side paging, no exact total): true/false = more pages exist; null = local source.
+  const [transactionsHasMore, setTransactionsHasMore] = useState<boolean | null>(null)
+  // Remote API only: whether total/sums are exact for the whole filtered result or just the current page.
+  const [remotePageMeta, setRemotePageMeta] = useState<{
+    totalIsExact: boolean
+    sumBaseScope: 'all' | 'page'
+    sumRefScope: 'all' | 'page'
+  } | null>(null)
   const [isTransactionsLoading, setIsTransactionsLoading] = useState(false)
   const [dbError, setDbError] = useState('')
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
   const sqliteInputRef = useRef<HTMLInputElement | null>(null)
   const hasTransactionsTable = dbTables.some((tableName) => tableName.toLowerCase() === 'transactions')
+  const hasDbSource = isRemoteSource || selectedDbFile !== null
+
+  // Single entry point: queries either the remote db-api or the locally opened SQLite file.
+  const inspectCurrentDb = (options: InspectLocalSqliteOptions) => {
+    if (isRemoteSource) {
+      return inspectRemoteDb(options).then((dbInfo) => {
+        applyRemotePageMeta(dbInfo)
+        return dbInfo
+      })
+    }
+
+    if (!selectedDbFile) {
+      return Promise.reject(new Error('Nu exista nicio sursa de date selectata.'))
+    }
+
+    return inspectLocalSqlite(selectedDbFile, options)
+  }
   const trDateIndex = getColumnIndex(transactionsColumns, 'trDate')
   const trTypeIndex = getColumnIndex(transactionsColumns, 'trType')
   const trSourceIndex = getColumnIndex(transactionsColumns, 'trSource')
@@ -215,7 +245,8 @@ function App() {
   const transactionsStart = transactionsTotalRows === 0 ? 0 : transactionsOffset + 1
   const transactionsEnd = transactionsOffset + transactionsRows.length
   const canGoPrev = transactionsOffset > 0
-  const canGoNext = transactionsEnd < transactionsTotalRows
+  const isServerPaged = transactionsHasMore !== null
+  const canGoNext = isServerPaged ? transactionsHasMore : transactionsEnd < transactionsTotalRows
   const activeTrTypeFilter = selectedTrType === 'all' ? undefined : selectedTrType
   const activeTrEventFilter = selectedTrEvent === 'all' ? undefined : selectedTrEvent
   const activeAccountFilter = selectedAccount === 'all' ? undefined : selectedAccount
@@ -237,9 +268,9 @@ function App() {
       })
     : activeSettingsSubmenuValues
 
-  const applyInspectedDbInfo = (dbInfo: InspectedDbInfo, file: File) => {
+  const applyInspectedDbInfo = (dbInfo: InspectedDbInfo, sourceName: string, file: File | null) => {
     setSelectedDbFile(file)
-    setDbFileName(file.name)
+    setDbFileName(sourceName)
     setDbTables(dbInfo.tableNames)
     setTransactionsColumns(dbInfo.latestTransactions?.columns ?? [])
     setTransactionsRows(dbInfo.latestTransactions?.rows ?? [])
@@ -251,16 +282,111 @@ function App() {
     setSettingsMenuValues(dbInfo.settingsMenu ?? EMPTY_SETTINGS_MENU)
     setTransactionsOffset(dbInfo.latestTransactions?.offset ?? 0)
     setTransactionsTotalRows(dbInfo.latestTransactions?.totalRows ?? 0)
+    applyRemotePageMeta(dbInfo)
     setSumTrValueBase(dbInfo.latestTransactions?.sumTrValueBase ?? 0)
     setSumTrValueRef(dbInfo.latestTransactions?.sumTrValueRef ?? 0)
   }
 
+  // Server-side paging info (remote API only); null for local SQLite files.
+  function applyRemotePageMeta(dbInfo: InspectedDbInfo) {
+    const preview = dbInfo.latestTransactions
+    if (!preview?.isServerPaged) {
+      setTransactionsHasMore(null)
+      setRemotePageMeta(null)
+      return
+    }
+
+    setTransactionsHasMore(preview.hasMore ?? false)
+    setRemotePageMeta({
+      totalIsExact: preview.totalIsExact ?? false,
+      sumBaseScope: preview.sumBaseScope ?? 'page',
+      sumRefScope: preview.sumRefScope ?? 'page',
+    })
+  }
+
+  const resetDbState = () => {
+    setDbError('')
+    setDbTables([])
+    setTransactionsColumns([])
+    setTransactionsRows([])
+    setTransactionsOrderedBy('')
+    setAvailableTrTypes([])
+    setAvailableTrEvents([])
+    setAvailableAccounts([])
+    setAvailableCategories([])
+    setSelectedTrType('all')
+    setSelectedTrEvent('all')
+    setSelectedAccount('all')
+    setSelectedCategory('all')
+    setSettingsMenuValues(EMPTY_SETTINGS_MENU)
+    setSelectedSettingsSubmenu('accounts')
+    setSettingsSearchInput('')
+    setDescriptionFilterInput('')
+    setAppliedDescriptionFilter('')
+    setFromDateInput('')
+    setToDateInput('')
+    setAppliedFromDate('')
+    setAppliedToDate('')
+    setSumTrValueBase(0)
+    setSumTrValueRef(0)
+    setTransactionsOffset(0)
+    setTransactionsTotalRows(0)
+    setTransactionsHasMore(null)
+    setRemotePageMeta(null)
+  }
+
+  const connectToDbApi = async (isCancelled: () => boolean = () => false) => {
+    setIsDbLoading(true)
+    resetDbState()
+    clearRemoteDbCache()
+
+    try {
+      const dbInfo = await inspectRemoteDb({
+        transactionsOffset: 0,
+        transactionsLimit: transactionsPageSize,
+        transactionsSortColumn: 'date',
+        transactionsSortDirection: 'desc',
+      })
+
+      if (isCancelled()) {
+        return
+      }
+
+      setSortColumn('date')
+      setSortDirection('desc')
+      setIsRemoteSource(true)
+      applyInspectedDbInfo(dbInfo, DB_API_SOURCE_NAME, null)
+      setDbInfoMessage(`Conectat la API: ${DB_API_URL}`)
+    } catch (error) {
+      if (isCancelled()) {
+        return
+      }
+
+      setIsRemoteSource(false)
+      setDbInfoMessage('Conectarea la API db-api a esuat.')
+      setDbError(toErrorMessage(error))
+    } finally {
+      if (!isCancelled()) {
+        setIsDbLoading(false)
+      }
+    }
+  }
+
   useEffect(() => {
+    let isCancelled = false
+
+    if (DB_API_AUTOCONNECT && DB_API_URL) {
+      void connectToDbApi(() => isCancelled)
+
+      return () => {
+        isCancelled = true
+      }
+    }
+
     if (!DEFAULT_REMOTE_DB_URL) {
       return
     }
 
-    let isCancelled = false
 
     void (async () => {
       setIsDbLoading(true)
@@ -289,7 +415,8 @@ function App() {
           return
         }
 
-        applyInspectedDbInfo(dbInfo, remoteFile)
+        applyInspectedDbInfo(dbInfo, remoteFile.name, remoteFile)
+        setIsRemoteSource(false)
         setDbInfoMessage(`Baza implicita a fost incarcata: ${remoteFile.name}`)
       } catch (error) {
         if (isCancelled) {
@@ -368,33 +495,9 @@ function App() {
     }
 
     setIsDbLoading(true)
-    setDbError('')
-    setDbTables([])
+    resetDbState()
+    setIsRemoteSource(false)
     setSelectedDbFile(selectedFile)
-    setTransactionsColumns([])
-    setTransactionsRows([])
-    setTransactionsOrderedBy('')
-    setAvailableTrTypes([])
-    setAvailableTrEvents([])
-    setAvailableAccounts([])
-    setAvailableCategories([])
-    setSelectedTrType('all')
-    setSelectedTrEvent('all')
-    setSelectedAccount('all')
-    setSelectedCategory('all')
-    setSettingsMenuValues(EMPTY_SETTINGS_MENU)
-    setSelectedSettingsSubmenu('accounts')
-    setSettingsSearchInput('')
-    setDescriptionFilterInput('')
-    setAppliedDescriptionFilter('')
-    setFromDateInput('')
-    setToDateInput('')
-    setAppliedFromDate('')
-    setAppliedToDate('')
-    setSumTrValueBase(0)
-    setSumTrValueRef(0)
-    setTransactionsOffset(0)
-    setTransactionsTotalRows(0)
     setDbFileName(selectedFile.name)
 
     try {
@@ -413,7 +516,7 @@ function App() {
       })
 
       setDbInfoMessage(`Baza deschisa cu succes. SQLite versiune: ${dbInfo.sqliteVersion}`)
-      applyInspectedDbInfo(dbInfo, selectedFile)
+      applyInspectedDbInfo(dbInfo, selectedFile.name, selectedFile)
     } catch {
       setDbInfoMessage('Nu s-a putut citi baza selectata.')
       setDbError('Verifica daca fisierul este o baza SQLite valida (.db, .sqlite, .sqlite3).')
@@ -430,7 +533,7 @@ function App() {
   }
 
   const handleTransactionsPageChange = async (nextOffset: number) => {
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -438,7 +541,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: nextOffset,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -476,7 +579,7 @@ function App() {
 
     setSelectedTrType(nextSelectedType)
 
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -484,7 +587,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: nextSelectedType === 'all' ? undefined : nextSelectedType,
@@ -522,7 +625,7 @@ function App() {
 
     setSelectedTrEvent(nextSelectedEvent)
 
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -530,7 +633,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -568,7 +671,7 @@ function App() {
 
     setSelectedAccount(nextSelectedAccount)
 
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -576,7 +679,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -614,7 +717,7 @@ function App() {
 
     setSelectedCategory(nextSelectedCategory)
 
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -622,7 +725,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -656,7 +759,7 @@ function App() {
   }
 
   const applyDescriptionFilter = async () => {
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -666,7 +769,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -703,7 +806,7 @@ function App() {
     setDescriptionFilterInput('')
     setAppliedDescriptionFilter('')
 
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -711,7 +814,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -745,7 +848,7 @@ function App() {
   }
 
   const applyDateRangeFilter = async () => {
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -768,7 +871,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -807,7 +910,7 @@ function App() {
     setAppliedFromDate('')
     setAppliedToDate('')
 
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -815,7 +918,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -852,7 +955,7 @@ function App() {
     setSortColumn(nextSortColumn)
     setSortDirection(nextSortDirection)
 
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -860,7 +963,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -926,7 +1029,7 @@ function App() {
 
     setTransactionsPageSize(parsedValue)
 
-    if (!selectedDbFile || !hasTransactionsTable) {
+    if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
@@ -934,7 +1037,7 @@ function App() {
     setDbError('')
 
     try {
-      const dbInfo = await inspectLocalSqlite(selectedDbFile, {
+      const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: parsedValue,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -1109,6 +1212,24 @@ function App() {
         {activeMenu === 'comenzi' && (
           <div style={{ display: 'grid', gap: '12px' }}>
             <p style={{ margin: 0 }}>Comanda: incearca o baza de date SQLite din local.</p>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <button
+                onClick={() => void connectToDbApi()}
+                disabled={isDbLoading || !DB_API_URL}
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: '6px',
+                  border: '1px solid #ccc',
+                  background: isDbLoading ? '#f2f2f2' : '#fff',
+                  color: '#111',
+                  cursor: isDbLoading ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {isDbLoading ? 'Incarcare...' : isRemoteSource ? 'Reincarca din API' : 'Conecteaza la API'}
+              </button>
+              <span style={{ color: '#666', wordBreak: 'break-all' }}>{DB_API_URL || 'VITE_DB_API_URL nu este setat.'}</span>
+            </div>
 
             <div>
               <input
@@ -1370,7 +1491,7 @@ function App() {
 
             {dbFileName && hasTransactionsTable && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                <label htmlFor='description-filter'>Search trDescription:</label>
+                <label htmlFor='description-filter'>Search:</label>
                 <input
                   id='description-filter'
                   type='text'
@@ -1566,7 +1687,11 @@ function App() {
                 <span style={{ color: '#666' }}>
                   {isTransactionsLoading
                     ? 'Incarcare tranzactii...'
-                    : `Afisare ${transactionsStart}-${transactionsEnd} din ${transactionsTotalRows}`}
+                    : isServerPaged && !remotePageMeta?.totalIsExact
+                      ? transactionsRows.length === 0
+                        ? 'Nu mai sunt tranzactii.'
+                        : `Afisare ${transactionsStart}-${transactionsEnd}${transactionsHasMore ? ' (mai sunt)' : ' (final)'}`
+                      : `Afisare ${transactionsStart}-${transactionsEnd} din ${transactionsTotalRows}`}
                 </span>
               </div>
             )}
@@ -1634,8 +1759,8 @@ function App() {
                               </div>
                               {columnName === 'Value' && (
                                 <div style={{ fontSize: '11px', color: '#666', marginTop: '2px', lineHeight: 1.2 }}>
-                                  <div>Base: {VALUE_SUM_FORMATTER.format(sumTrValueBase)}</div>
-                                  <div>Ref: {VALUE_SUM_FORMATTER.format(sumTrValueRef)}</div>
+                                  <div>Base{remotePageMeta?.sumBaseScope === 'page' ? ' (pagina)' : ''}: {VALUE_SUM_FORMATTER.format(sumTrValueBase)}</div>
+                                  <div>Ref{remotePageMeta?.sumRefScope === 'page' ? ' (pagina)' : ''}: {VALUE_SUM_FORMATTER.format(sumTrValueRef)}</div>
                                 </div>
                               )}
                             </button>
@@ -1677,7 +1802,7 @@ function App() {
           <div style={{ display: 'grid', gap: '12px' }}>
             <p style={{ margin: 0 }}>Setari disponibile din tabela settings (filtrate pe type).</p>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <div className='settings-search-controls' style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
               <label htmlFor='settings-search'>Search settings:</label>
               <input
                 id='settings-search'
@@ -1707,7 +1832,7 @@ function App() {
               </button>
             </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            <div className='settings-submenu-buttons' style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
               {SETTINGS_SUBMENUS.map((submenu) => (
                 <button
                   key={submenu.key}

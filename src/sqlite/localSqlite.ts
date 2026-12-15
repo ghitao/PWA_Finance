@@ -38,6 +38,15 @@ export type TransactionsPreview = {
   availableTrEvents: string[]
   availableAccounts: string[]
   availableCategories: string[]
+  /** Set by the remote API source: paging is done on the server and the exact total is unknown. */
+  isServerPaged?: boolean
+  /** Remote API only: true when there is at least one more page after the current one. */
+  hasMore?: boolean
+  /** Remote API only: false when totalRows is just "rows seen so far" (API returned no total). */
+  totalIsExact?: boolean
+  /** Remote API only: 'all' = sum over whole filtered result, 'page' = current page only. */
+  sumBaseScope?: 'all' | 'page'
+  sumRefScope?: 'all' | 'page'
 }
 
 export type InspectLocalSqliteOptions = {
@@ -309,7 +318,8 @@ function loadLatestTransactions(
   const trDateOrderExpression = trDateColumnName
     ? `(CASE WHEN typeof(${quoteIdentifier(trDateColumnName)}) IN ('integer', 'real') THEN CASE WHEN CAST(${quoteIdentifier(trDateColumnName)} AS REAL) > 9999999999 THEN CAST(${quoteIdentifier(trDateColumnName)} AS REAL) / 1000 ELSE CAST(${quoteIdentifier(trDateColumnName)} AS REAL) END ELSE CAST(strftime('%s', CAST(${quoteIdentifier(trDateColumnName)} AS TEXT)) AS REAL) END)`
     : ''
-  const trValueOrderExpression = trValueExpression(columnNames)
+  // Value sort prefers trValueBase (base currency) so different currencies compare correctly; fallback trValue.
+  const trValueOrderExpression = trValueBaseExpression(columnNames) || trValueExpression(columnNames)
 
   if (hasTypeFilter) {
     filters.push(`${quoteIdentifier(trTypeColumnName!)} = ${quoteSqlString(trTypeFilter!.trim())}`)
