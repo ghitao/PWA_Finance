@@ -1,6 +1,6 @@
 import { type ChangeEvent, useEffect, useRef, useState } from 'react'
 import { inspectLocalSqlite, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
-import { clearRemoteDbCache, DB_API_URL, inspectRemoteDb } from './api/dbApi'
+import { clearRemoteDbCache, DB_API_URL, getStoredDbApiKey, inspectRemoteDb, storeDbApiKey } from './api/dbApi'
 
 type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'setari'
 type SortColumn = 'date' | 'value'
@@ -171,6 +171,9 @@ function App() {
   const [settingsMenuValues, setSettingsMenuValues] = useState<Record<SettingsSubmenuKey, SettingsMenuEntry[]>>(EMPTY_SETTINGS_MENU)
   const [selectedSettingsSubmenu, setSelectedSettingsSubmenu] = useState<SettingsSubmenuKey>('accounts')
   const [settingsSearchInput, setSettingsSearchInput] = useState('')
+  const [apiKeyInput, setApiKeyInput] = useState(() => getStoredDbApiKey())
+  const [isApiKeyVisible, setIsApiKeyVisible] = useState(false)
+  const [apiKeyMessage, setApiKeyMessage] = useState('')
   const [transactionsPageSizeInput, setTransactionsPageSizeInput] = useState(String(DEFAULT_TRANSACTIONS_PAGE_SIZE))
   const [transactionsPageSize, setTransactionsPageSize] = useState(DEFAULT_TRANSACTIONS_PAGE_SIZE)
   const [descriptionFilterInput, setDescriptionFilterInput] = useState('')
@@ -1074,6 +1077,20 @@ function App() {
     setSettingsSearchInput('')
   }
 
+  const saveApiKey = () => {
+    try {
+      storeDbApiKey(apiKeyInput.trim())
+      setApiKeyInput(apiKeyInput.trim())
+      setApiKeyMessage('Cheia a fost salvata pe acest dispozitiv.')
+      setDbError('')
+      if (isRemoteSource || !selectedDbFile) {
+        void connectToDbApi()
+      }
+    } catch {
+      setApiKeyMessage('Nu am putut salva cheia in stocarea locala a browserului.')
+    }
+  }
+
   const handleToggleSettingEnabled = (submenuKey: SettingsSubmenuKey, targetEntry: SettingsMenuEntry) => {
     setSettingsMenuValues((previousValues) => ({
       ...previousValues,
@@ -1801,6 +1818,35 @@ function App() {
         {activeMenu === 'setari' && (
           <div style={{ display: 'grid', gap: '12px' }}>
             <p style={{ margin: 0 }}>Setari disponibile din tabela settings (filtrate pe type).</p>
+
+            <section className='api-key-settings' aria-labelledby='api-key-heading'>
+              <h2 id='api-key-heading' style={{ margin: '0 0 8px', fontSize: '1.05rem' }}>Cheie API</h2>
+              <div className='api-key-controls'>
+                <input
+                  type={isApiKeyVisible ? 'text' : 'password'}
+                  value={apiKeyInput}
+                  onChange={(event) => {
+                    setApiKeyInput(event.target.value)
+                    setApiKeyMessage('')
+                  }}
+                  autoComplete='off'
+                  spellCheck={false}
+                  aria-label='Cheie API db-api'
+                  placeholder='Introdu cheia x-cortex-key'
+                />
+                <button type='button' onClick={() => setIsApiKeyVisible((visible) => !visible)}>
+                  {isApiKeyVisible ? 'Ascunde' : 'Afiseaza'}
+                </button>
+                <button type='button' onClick={saveApiKey} disabled={!apiKeyInput.trim()}>
+                  Salveaza cheia
+                </button>
+              </div>
+              <p className='api-key-help'>
+                Cheia se stocheaza doar in acest browser/dispozitiv. Nu se sincronizeaza automat cu alte dispozitive.
+                Fiind folosita de o aplicatie web, poate fi vazuta de cineva care are acces la acest dispozitiv.
+              </p>
+              {apiKeyMessage && <p className='api-key-message' role='status'>{apiKeyMessage}</p>}
+            </section>
 
             <div className='settings-search-controls' style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
               <label htmlFor='settings-search'>Search settings:</label>

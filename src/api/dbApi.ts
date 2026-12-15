@@ -12,13 +12,27 @@ export const DB_API_URL = String(
   import.meta.env.VITE_DB_API_URL ?? 'https://cortex.tkme.eu/webhook/db-api',
 ).trim()
 
-// Access key sent as `x-cortex-key` header (set VITE_DB_API_KEY in .env.local, not committed).
-export const DB_API_KEY = String(import.meta.env.VITE_DB_API_KEY ?? '').trim()
+// Per-device browser key; VITE_DB_API_KEY is only the initial fallback for local builds.
+const DEFAULT_DB_API_KEY = String(import.meta.env.VITE_DB_API_KEY ?? '').trim()
+const DB_API_KEY_STORAGE_KEY = 'cover-pwa.db-api-key'
+
+export function getStoredDbApiKey(): string {
+  try {
+    return window.localStorage.getItem(DB_API_KEY_STORAGE_KEY) ?? DEFAULT_DB_API_KEY
+  } catch {
+    return DEFAULT_DB_API_KEY
+  }
+}
+
+export function storeDbApiKey(apiKey: string): void {
+  window.localStorage.setItem(DB_API_KEY_STORAGE_KEY, apiKey)
+}
 
 function buildHeaders(): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-  if (DB_API_KEY) {
-    headers['x-cortex-key'] = DB_API_KEY
+  const apiKey = getStoredDbApiKey().trim()
+  if (apiKey) {
+    headers['x-cortex-key'] = apiKey
   }
   return headers
 }
@@ -137,7 +151,7 @@ export async function getItemsPage(request: GetItemsRequest, apiUrl: string = DB
 
   if (response.status === 401 || response.status === 403) {
     throw new Error(
-      `API db-api a refuzat accesul (HTTP ${response.status}). Verifica VITE_DB_API_KEY (header x-cortex-key).`,
+      `API db-api a refuzat accesul (HTTP ${response.status}). Verifica cheia x-cortex-key din Setari.`,
     )
   }
 
