@@ -9,6 +9,7 @@ import {
   getStoredDbApiKey,
   inspectRemoteDb,
   storeDbApiKey,
+  updateSettingEnabled,
   type AccountTotal,
   type MonthlyTotals,
   type MonthlyTotalsKey,
@@ -363,6 +364,10 @@ function App() {
   const [settingsMenuValues, setSettingsMenuValues] = useState<Record<SettingsSubmenuKey, SettingsMenuEntry[]>>(EMPTY_SETTINGS_MENU)
   const [selectedSettingsSubmenu, setSelectedSettingsSubmenu] = useState<SettingsSubmenuKey>('accounts')
   const [settingsSearchInput, setSettingsSearchInput] = useState('')
+  const [settingsSaveError, setSettingsSaveError] = useState('')
+  const [isSettingsSaving, setIsSettingsSaving] = useState(false)
+  const settingsSavingRef = useRef(false)
+  const dbGenerationRef = useRef(0)
   const [apiKeyInput, setApiKeyInput] = useState(() => getStoredDbApiKey())
   const [isApiKeyVisible, setIsApiKeyVisible] = useState(false)
   const [apiKeyMessage, setApiKeyMessage] = useState('')
@@ -502,6 +507,8 @@ function App() {
   }
 
   const resetDbState = () => {
+    dbGenerationRef.current += 1
+    setSettingsSaveError('')
     setDbError('')
     setDbTables([])
     setTransactionsColumns([])
@@ -1285,13 +1292,46 @@ function App() {
     }
   }
 
-  const handleToggleSettingEnabled = (submenuKey: SettingsSubmenuKey, targetEntry: SettingsMenuEntry) => {
-    setSettingsMenuValues((previousValues) => ({
-      ...previousValues,
-      [submenuKey]: previousValues[submenuKey].map((entry) =>
-        entry === targetEntry ? { ...entry, boEnabled: !entry.boEnabled } : entry,
-      ),
-    }))
+  const handleToggleSettingEnabled = async (submenuKey: SettingsSubmenuKey, targetEntry: SettingsMenuEntry) => {
+    if (settingsSavingRef.current || isDbLoading) return
+    setSettingsSaveError('')
+    if (!isRemoteSource) {
+      setSettingsMenuValues((previousValues) => ({
+        ...previousValues,
+        [submenuKey]: previousValues[submenuKey].map((entry) =>
+          entry === targetEntry ? { ...entry, boEnabled: !entry.boEnabled } : entry,
+        ),
+      }))
+      return
+    }
+    const id = targetEntry.id
+    const matches = Object.values(settingsMenuValues).flat().filter((entry) => entry.id === id)
+    if (id === undefined || matches.length !== 1) {
+      setSettingsSaveError('Setarea nu are un ID unic valid; salvarea nu este posibila.')
+      return
+    }
+    const generation = dbGenerationRef.current
+    const enabled = !targetEntry.boEnabled
+    settingsSavingRef.current = true
+    setIsSettingsSaving(true)
+    try {
+      await updateSettingEnabled(id, enabled)
+      if (generation === dbGenerationRef.current) {
+        setSettingsMenuValues((previousValues) => ({
+          ...previousValues,
+          [submenuKey]: previousValues[submenuKey].map((entry) =>
+            entry.id === id ? { ...entry, boEnabled: enabled } : entry,
+          ),
+        }))
+      }
+    } catch (error) {
+      if (generation === dbGenerationRef.current) {
+        setSettingsSaveError(`${toErrorMessage(error)} Reincarca setarile daca starea este incerta.`)
+      }
+    } finally {
+      settingsSavingRef.current = false
+      setIsSettingsSaving(false)
+    }
   }
 
   return (
@@ -2025,6 +2065,9 @@ function App() {
         {activeMenu === 'setari' && (
           <div style={{ display: 'grid', gap: '12px' }}>
             <p style={{ margin: 0 }}>Setari disponibile din tabela settings (filtrate pe type).</p>
+            {!isRemoteSource && selectedDbFile && <p style={{ margin: 0 }}>Pentru baza locala, switch-urile modifica doar afisarea, nu si fisierul.</p>}
+            {settingsSaveError && <p role='alert' style={{ margin: 0, color: '#b00020' }}>{settingsSaveError}</p>}
+            {isSettingsSaving && <p role='status' style={{ margin: 0 }}>Se salveaza...</p>}
 
             <section className='api-key-settings' aria-labelledby='api-key-heading'>
               <h2 id='api-key-heading' style={{ margin: '0 0 8px', fontSize: '1.05rem' }}>Cheie API</h2>
@@ -2124,7 +2167,8 @@ function App() {
                           <button
                             type='button'
                             className={`settings-switch ${value.boEnabled ? 'settings-switch--on' : 'settings-switch--off'}`}
-                            onClick={() => handleToggleSettingEnabled(selectedSettingsSubmenu, value)}
+                            onClick={() => void handleToggleSettingEnabled(selectedSettingsSubmenu, value)}
+                            disabled={isSettingsSaving || isDbLoading}
                             aria-pressed={value.boEnabled}
                           >
                             <span className='settings-switch-track'>
@@ -2217,7 +2261,8 @@ function App() {
                               <button
                                 type='button'
                                 className={`settings-switch ${value.boEnabled ? 'settings-switch--on' : 'settings-switch--off'}`}
-                                onClick={() => handleToggleSettingEnabled(selectedSettingsSubmenu, value)}
+                                onClick={() => void handleToggleSettingEnabled(selectedSettingsSubmenu, value)}
+                                disabled={isSettingsSaving || isDbLoading}
                                 aria-pressed={value.boEnabled}
                               >
                                 <span className='settings-switch-track'>

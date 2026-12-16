@@ -9,6 +9,7 @@ export type LocalSqliteInfo = {
 }
 
 export type SettingsMenuEntry = {
+  id?: number
   name: string
   description: string
   subType: string
@@ -170,7 +171,7 @@ function normalizeDistinctValues(values: string[]): string[] {
 function toBooleanLike(value: unknown): boolean {
   const normalized = String(value ?? '').trim().toLowerCase()
 
-  return ['1', 'true', 'yes', 'y', 'enabled', 'on'].includes(normalized)
+  return /^1(?:\.0+)?$/.test(normalized) || ['true', 'yes', 'y', 'enabled', 'on'].includes(normalized)
 }
 
 function loadSettingsRowsByType(

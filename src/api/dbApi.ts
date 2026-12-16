@@ -254,7 +254,8 @@ function toNumber(value: unknown): number {
 }
 
 function toBooleanLike(value: unknown): boolean {
-  return ['1', 'true', 'yes', 'y', 'enabled', 'on'].includes(toText(value).trim().toLowerCase())
+  const normalized = toText(value).trim().toLowerCase()
+  return /^1(?:\.0+)?$/.test(normalized) || ['true', 'yes', 'y', 'enabled', 'on'].includes(normalized)
 }
 
 /**
@@ -372,7 +373,10 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
       continue
     }
 
+    const rawId = getField(row, 'id')
+    const parsedId = toOptionalNumber(rawId)
     const entry: SettingsMenuEntry = {
+      id: parsedId !== undefined && Number.isSafeInteger(parsedId) && parsedId > 0 ? parsedId : undefined,
       name: toText(getField(row, 'Name')).trim(),
       description: toText(getField(row, 'Description')).trim(),
       subType: toText(getField(row, 'subType', 'sub_type')).trim(),
@@ -388,6 +392,40 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
 
   cache.settings = grouped
   return grouped
+}
+
+/** Updates only boEnabled on a settings row; the server must explicitly confirm success. */
+export async function updateSettingEnabled(id: number, enabled: boolean): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error('Setarea nu are un ID valid.')
+  }
+  const settingsAtRequest = cache.settings
+  const response = await fetch(DB_API_URL, {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({ action: 'updateItem', table: 'settings', id, fields: { boEnabled: enabled ? '1' : '0' } }),
+    cache: 'no-store',
+  })
+  const text = await response.text()
+  let payload: DbApiPayload | undefined
+  try {
+    const json: unknown = JSON.parse(text)
+    payload = (Array.isArray(json) ? json[0] : json) as DbApiPayload | undefined
+  } catch {
+    // Missing or malformed responses cannot confirm a write.
+  }
+  if (!response.ok || payload?.ok !== true) {
+    const reason = payload?.error ?? payload?.message
+    throw new Error(`Salvarea nu a fost confirmata${!response.ok ? ` (HTTP ${response.status})` : ''}${reason ? `: ${String(reason)}` : '.'} Reincarca setarile pentru verificare.`)
+  }
+
+  if (settingsAtRequest && cache.settings === settingsAtRequest) {
+    for (const type of SETTINGS_TYPES) {
+      settingsAtRequest[type] = settingsAtRequest[type].map((entry) =>
+        entry.id === id ? { ...entry, boEnabled: enabled } : entry,
+      )
+    }
+  }
 }
 
 function normalizeRequest(request: GetItemsRequest): GetItemsRequest {
