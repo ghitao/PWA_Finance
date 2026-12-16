@@ -1,6 +1,18 @@
 import { type ChangeEvent, useEffect, useRef, useState } from 'react'
 import { inspectLocalSqlite, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
-import { clearRemoteDbCache, DB_API_URL, getStoredDbApiKey, inspectRemoteDb, storeDbApiKey } from './api/dbApi'
+import {
+  clearRemoteDbCache,
+  DB_API_URL,
+  getAccountTotals,
+  getMonthlyTotals,
+  getYearlyTotals,
+  getStoredDbApiKey,
+  inspectRemoteDb,
+  storeDbApiKey,
+  type AccountTotal,
+  type MonthlyTotals,
+  type MonthlyTotalsKey,
+} from './api/dbApi'
 
 type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'setari'
 type SortColumn = 'date' | 'value'
@@ -148,6 +160,186 @@ function toErrorMessage(error: unknown): string {
   return 'Eroare necunoscuta.'
 }
 
+const PERIOD_ROWS: Array<{ key: MonthlyTotalsKey; label: string }> = [
+  { key: 'income', label: 'Income' },
+  { key: 'expense', label: 'Expenses' },
+  { key: 'budget', label: 'Budget' },
+]
+// Dashboard widget: Income / Expenses / Budget for one month or one year, with prev/next arrows.
+function PeriodTotalsWidget({
+  title,
+  unit,
+  isRemote,
+  includeAssetExpenses,
+}: {
+  title: string
+  unit: 'month' | 'year'
+  isRemote: boolean
+  includeAssetExpenses: boolean
+}) {
+  const [cursor, setCursor] = useState(() => {
+    const now = new Date()
+    return { year: now.getFullYear(), month: now.getMonth() }
+  })
+  const [totals, setTotals] = useState<MonthlyTotals | null>(null)
+  const [error, setError] = useState('')
+  const [isLoading, setIsLoading] = useState(false)
+  useEffect(() => {
+    if (!isRemote) {
+      return
+    }
+    let cancelled = false
+    setIsLoading(true)
+    setError('')
+    const request =
+      unit === 'month'
+        ? getMonthlyTotals(cursor.year, cursor.month, includeAssetExpenses)
+        : getYearlyTotals(cursor.year, includeAssetExpenses)
+    request
+      .then((result) => {
+        if (!cancelled) {
+          setTotals(result)
+        }
+      })
+      .catch((requestError: unknown) => {
+        if (!cancelled) {
+          setTotals(null)
+          setError(toErrorMessage(requestError))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoading(false)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isRemote, unit, cursor, includeAssetExpenses])
+  const shift = (delta: number) => {
+    setCursor((prev) =>
+      unit === 'month'
+        ? (() => {
+            const next = new Date(prev.year, prev.month + delta, 1)
+            return { year: next.getFullYear(), month: next.getMonth() }
+          })()
+        : { year: prev.year + delta, month: prev.month },
+    )
+  }
+  const label =
+    unit === 'month'
+      ? new Intl.DateTimeFormat('ro-RO', { month: 'long', year: 'numeric' }).format(new Date(cursor.year, cursor.month, 1))
+      : String(cursor.year)
+  const maxBase = Math.max(1, ...PERIOD_ROWS.map((row) => Math.abs(totals?.[row.key].base ?? 0)))
+  return (
+    <div className='monthly-widget'>
+      <div className='monthly-widget__header'>
+        <button type='button' className='monthly-widget__arrow' aria-label='Perioada anterioara' onClick={() => shift(-1)}>
+          ‹
+        </button>
+        <div className='monthly-widget__title'>
+          <strong>{title}</strong>
+          <span>{label}</span>
+        </div>
+        <button type='button' className='monthly-widget__arrow' aria-label='Perioada urmatoare' onClick={() => shift(1)}>
+          ›
+        </button>
+      </div>
+      {!isRemote && <p className='monthly-widget__note'>Conecteaza-te la API (Comenzi) ca sa vezi totalurile.</p>}
+      {error && <p className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
+      {isRemote && (
+        <div className={`monthly-widget__rows${isLoading ? ' monthly-widget__rows--loading' : ''}`}>
+          {PERIOD_ROWS.map(({ key, label: rowLabel }) => {
+            const base = Math.abs(totals?.[key].base ?? 0)
+            const ref = Math.abs(totals?.[key].ref ?? 0)
+            return (
+              <div key={key} className='monthly-row'>
+                <div className='monthly-row__label'>{rowLabel}</div>
+                <div className='monthly-bar'>
+                  <div className={`monthly-bar__fill monthly-bar__fill--${key}`} style={{ width: `${(base / maxBase) * 100}%` }} />
+                  <span className='monthly-bar__value'>
+                    Base: {VALUE_SUM_FORMATTER.format(base)} / Ref: {VALUE_SUM_FORMATTER.format(ref)}
+                  </span>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+// Dashboard widget: value (sum trValueBase / trValueRef where trSource = account) for each enabled account.
+function AccountsWidget({ isRemote, accountNames }: { isRemote: boolean; accountNames: string[] }) {
+  const [totals, setTotals] = useState<AccountTotal[]>([])
+  const [error, setError] = useState('')
+  const [isLoading, setIsLoading] = useState(false)
+  const namesKey = accountNames.join('|')
+  useEffect(() => {
+    if (!isRemote || accountNames.length === 0) {
+      setTotals([])
+      return
+    }
+    let cancelled = false
+    setIsLoading(true)
+    setError('')
+    getAccountTotals(accountNames)
+      .then((result) => {
+        if (!cancelled) {
+          setTotals(result)
+        }
+      })
+      .catch((requestError: unknown) => {
+        if (!cancelled) {
+          setTotals([])
+          setError(toErrorMessage(requestError))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoading(false)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isRemote, namesKey])
+  const maxBase = Math.max(1, ...totals.map((item) => Math.abs(item.base)))
+  // Positive values first (largest to smallest), negative values last.
+  const sortedTotals = [...totals].sort((x, y) => Number(y.base >= 0) - Number(x.base >= 0) || y.base - x.base)
+  return (
+    <div className='monthly-widget'>
+      <div className='monthly-widget__header'>
+        <div className='monthly-widget__title'>
+          <strong>Accounts</strong>
+          <span>{accountNames.length} active</span>
+        </div>
+      </div>
+      {!isRemote && <p className='monthly-widget__note'>Conecteaza-te la API (Comenzi) ca sa vezi conturile.</p>}
+      {isRemote && accountNames.length === 0 && <p className='monthly-widget__note'>Nu exista conturi active.</p>}
+      {error && <p className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
+      {isRemote && (
+        <div className={`monthly-widget__rows${isLoading ? ' monthly-widget__rows--loading' : ''}`}>
+          {sortedTotals.map((item) => (
+            <div key={item.name} className='monthly-row'>
+              <div className='monthly-row__label'>{item.name}</div>
+              <div className='monthly-bar'>
+                <div
+                  className={`monthly-bar__fill monthly-bar__fill--${item.base < 0 ? 'expense' : 'income'}`}
+                  style={{ width: `${(Math.abs(item.base) / maxBase) * 100}%` }}
+                />
+                <span className='monthly-bar__value'>
+                  Base: {VALUE_SUM_FORMATTER.format(item.base)} / Ref: {VALUE_SUM_FORMATTER.format(item.ref)}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
 function App() {
   const [activeMenu, setActiveMenu] = useState<MenuItem>('dashboard')
   const [isCommandsOpen, setIsCommandsOpen] = useState(false)
@@ -198,6 +390,7 @@ function App() {
   } | null>(null)
   const [isTransactionsLoading, setIsTransactionsLoading] = useState(false)
   const [dbError, setDbError] = useState('')
+  const [dashboardIncludeAssetExpenses, setDashboardIncludeAssetExpenses] = useState(false)
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
   const sqliteInputRef = useRef<HTMLInputElement | null>(null)
   const hasTransactionsTable = dbTables.some((tableName) => tableName.toLowerCase() === 'transactions')
@@ -218,6 +411,7 @@ function App() {
 
     return inspectLocalSqlite(selectedDbFile, options)
   }
+
   const trDateIndex = getColumnIndex(transactionsColumns, 'trDate')
   const trTypeIndex = getColumnIndex(transactionsColumns, 'trType')
   const trSourceIndex = getColumnIndex(transactionsColumns, 'trSource')
@@ -1225,7 +1419,20 @@ function App() {
           minHeight: '120px',
         }}
       >
-        {activeMenu === 'dashboard' && <p>Overview rapid al aplicatiei.</p>}
+        {activeMenu === 'dashboard' && (
+          <div style={{ display: 'grid', gap: '24px' }}>
+            <label className='dashboard-filter'>
+              <input type='checkbox' checked={dashboardIncludeAssetExpenses} onChange={(event) => setDashboardIncludeAssetExpenses(event.target.checked)} />
+              <span>Include Asset Expenses</span>
+            </label>
+            <PeriodTotalsWidget title='Monthly' unit='month' isRemote={isRemoteSource} includeAssetExpenses={dashboardIncludeAssetExpenses} />
+            <PeriodTotalsWidget title='Yearly' unit='year' isRemote={isRemoteSource} includeAssetExpenses={dashboardIncludeAssetExpenses} />
+            <AccountsWidget
+              isRemote={isRemoteSource}
+              accountNames={settingsMenuValues.accounts.filter((entry) => entry.boEnabled && entry.name).map((entry) => entry.name)}
+            />
+          </div>
+        )}
         {activeMenu === 'comenzi' && (
           <div style={{ display: 'grid', gap: '12px' }}>
             <p style={{ margin: 0 }}>Comanda: incearca o baza de date SQLite din local.</p>

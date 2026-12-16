@@ -499,6 +499,70 @@ function buildTransactionsPreview(
   }
 }
 
+// ---------- dashboard: monthly totals ----------
+
+export type MonthlyTotalsKey = 'income' | 'expense' | 'budget'
+export type MonthlyTotals = Record<MonthlyTotalsKey, { base: number; ref: number }>
+
+const MONTHLY_TYPES: Array<{ key: MonthlyTotalsKey; trType: string }> = [
+  { key: 'income', trType: 'INCOME' },
+  { key: 'expense', trType: 'EXPENSE' },
+  { key: 'budget', trType: 'BUDGET' },
+]
+
+/** Sums trValueBase / trValueRef per trType for a date interval (server-side, whole interval). */
+async function getPeriodTotals(start: Date, end: Date, includeAssetExpenses: boolean): Promise<MonthlyTotals> {
+  const startDate = String(start.getTime())
+  const endDate = String(end.getTime())
+  const pages = await Promise.all(
+    MONTHLY_TYPES.map(({ trType }) =>
+      getItemsPage({
+        table: 'transactions',
+        // Include Asset Expenses checked -> no boRemindMe filter; unchecked -> only boRemindMe = '0'.
+        filters: includeAssetExpenses ? { trType } : { trType, boRemindMe: '0' },
+        startDate,
+        endDate,
+        page: 1,
+        limit: 1,
+        sumBy: ['trValueBase', 'trValueRef'],
+      }),
+    ),
+  )
+  const totals = {} as MonthlyTotals
+  MONTHLY_TYPES.forEach(({ key }, index) => {
+    totals[key] = {
+      base: pages[index].sumTotals?.trValueBase ?? 0,
+      ref: pages[index].sumTotals?.trValueRef ?? 0,
+    }
+  })
+  return totals
+}
+export function getMonthlyTotals(year: number, monthIndex: number, includeAssetExpenses = false): Promise<MonthlyTotals> {
+  return getPeriodTotals(new Date(year, monthIndex, 1, 0, 0, 0, 0), new Date(year, monthIndex + 1, 0, 23, 59, 59, 999), includeAssetExpenses)
+}
+export function getYearlyTotals(year: number, includeAssetExpenses = false): Promise<MonthlyTotals> {
+  return getPeriodTotals(new Date(year, 0, 1, 0, 0, 0, 0), new Date(year, 11, 31, 23, 59, 59, 999), includeAssetExpenses)
+}
+// ---------- dashboard: accounts ----------
+
+export type AccountTotal = { name: string; base: number; ref: number }
+
+/** Sums trValueBase / trValueRef of all transactions where trSource = account (server-side, per account). */
+export async function getAccountTotals(accountNames: string[]): Promise<AccountTotal[]> {
+  return Promise.all(
+    accountNames.map(async (name) => {
+      const page = await getItemsPage({
+        table: 'transactions',
+        filters: { trSource: name },
+        page: 1,
+        limit: 1,
+        sumBy: ['trValueBase', 'trValueRef'],
+      })
+      return { name, base: page.sumTotals?.trValueBase ?? 0, ref: page.sumTotals?.trValueRef ?? 0 }
+    }),
+  )
+}
+
 // ---------- public entry point (same shape as inspectLocalSqlite) ----------
 
 export async function inspectRemoteDb(options: InspectLocalSqliteOptions = {}): Promise<LocalSqliteInfo> {
