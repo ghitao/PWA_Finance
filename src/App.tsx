@@ -2705,9 +2705,6 @@ function App() {
                           <details
                             className='finance-mobile-actions'
                             name='transaction-actions'
-                            onBlur={(event) => {
-                              if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
-                            }}
                             onKeyDown={(event) => {
                               if (event.key === 'Escape') {
                                 event.currentTarget.open = false
