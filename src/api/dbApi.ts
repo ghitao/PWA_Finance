@@ -1,4 +1,5 @@
 import type {
+  CurrencyRate,
   InspectLocalSqliteOptions,
   LocalSqliteInfo,
   SettingsMenuEntry,
@@ -95,6 +96,9 @@ const SETTINGS_TYPES = [
   'events',
   'incomes',
   'currencies',
+  'basecurrency',
+  'referencecurrency',
+  'fix',
 ] as const
 
 // ---------- low level ----------
@@ -232,6 +236,26 @@ function getField(row: ApiRow, ...names: string[]): unknown {
   return matchingKey ? row[matchingKey] : undefined
 }
 
+/** Fetches the latest rate, expressed as currency units per reference currency unit. */
+export async function getLatestRemoteCurrencyRate(currency: string): Promise<CurrencyRate> {
+  const [row] = await getItems({
+    table: 'currencies',
+    filters: { Currency: currency },
+    orderBy: 'Date',
+    orderDir: 'DESC',
+    page: 1,
+    limit: 1,
+  })
+  const value = row ? toOptionalNumber(getField(row, 'Value')) : undefined
+  const date = row ? toOptionalNumber(getField(row, 'Date')) : undefined
+  const referenceCurrency = row ? String(getField(row, 'refCurrency') ?? '').trim().toUpperCase() : ''
+  const returnedCurrency = row ? String(getField(row, 'Currency') ?? '').trim().toUpperCase() : ''
+  if (value === undefined || value <= 0 || date === undefined || !referenceCurrency || returnedCurrency !== currency.toUpperCase()) {
+    throw new Error(`Curs valutar lipsa sau invalid pentru ${currency}.`)
+  }
+  return { value, referenceCurrency, date }
+}
+
 function toText(value: unknown): string {
   if (value === null || value === undefined) {
     return ''
@@ -355,7 +379,7 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
   } catch (error) {
     // Don't block transactions if settings fail; not cached -> retried on the next request.
     console.warn('db-api: incarcarea settings a esuat, continui fara setari.', error)
-    return { accounts: [], partner_accounts: [], categories: [], events: [], incomes: [], currencies: [] }
+    return { accounts: [], partner_accounts: [], categories: [], events: [], incomes: [], currencies: [], basecurrency: [], referencecurrency: [], fix: [] }
   }
 
   const grouped: SettingsMenuValues = {
@@ -365,6 +389,9 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
     events: [],
     incomes: [],
     currencies: [],
+    basecurrency: [],
+    referencecurrency: [],
+    fix: [],
   }
 
   for (const row of rows) {
@@ -392,6 +419,47 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
 
   cache.settings = grouped
   return grouped
+}
+
+/** Inserts one row into `transactions`; the server must explicitly confirm success. */
+export function addTransaction(fields: Record<string, string>): Promise<void> {
+  return writeTransaction({ action: 'addItem', table: 'transactions', fields }, 'Nota nu a fost salvata')
+}
+
+/** Updates one row of `transactions` by id; the server must explicitly confirm success. */
+export async function updateTransaction(id: number, fields: Record<string, string>): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Tranzactia nu are un ID valid.')
+  await writeTransaction({ action: 'updateItem', table: 'transactions', id, fields }, 'Nota nu a fost actualizata')
+}
+
+/** Deletes one row of `transactions` by id (server action `deleteItem`). */
+export async function deleteTransaction(id: number): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Tranzactia nu are un ID valid.')
+  await writeTransaction({ action: 'deleteItem', table: 'transactions', id }, 'Tranzactia nu a fost stearsa')
+}
+
+async function writeTransaction(body: Record<string, unknown>, failMessage: string): Promise<void> {
+  const response = await fetch(DB_API_URL, {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify(body),
+    cache: 'no-store',
+  })
+  const text = await response.text()
+  let payload: DbApiPayload | undefined
+  try {
+    const json: unknown = JSON.parse(text)
+    payload = (Array.isArray(json) ? json[0] : json) as DbApiPayload | undefined
+  } catch {
+    // Missing or malformed responses cannot confirm a write.
+  }
+  if (!response.ok || payload?.ok !== true) {
+    const reason = payload?.error ?? payload?.message
+    const detail = reason ? String(reason) : text.trim().slice(0, 300)
+    throw new Error(`${failMessage}${!response.ok ? ` (HTTP ${response.status})` : ''}${detail ? `: ${detail}` : '.'}`)
+  }
+  // Cached transaction pages are now stale.
+  cache.transactionsByRequest.clear()
 }
 
 /** Updates only boEnabled on a settings row; the server must explicitly confirm success. */

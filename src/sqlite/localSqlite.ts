@@ -17,6 +17,8 @@ export type SettingsMenuEntry = {
   boEnabled: boolean
 }
 
+export type CurrencyRate = { value: number; referenceCurrency: string; date: number }
+
 export type SettingsMenuValues = {
   accounts: SettingsMenuEntry[]
   partner_accounts: SettingsMenuEntry[]
@@ -24,6 +26,9 @@ export type SettingsMenuValues = {
   events: SettingsMenuEntry[]
   incomes: SettingsMenuEntry[]
   currencies: SettingsMenuEntry[]
+  basecurrency: SettingsMenuEntry[]
+  referencecurrency: SettingsMenuEntry[]
+  fix: SettingsMenuEntry[]
 }
 
 export type TransactionsPreview = {
@@ -101,6 +106,30 @@ function quoteIdentifier(identifier: string): string {
 
 function quoteSqlString(value: string): string {
   return `'${value.replaceAll("'", "''")}'`
+}
+
+/** Returns the most recent rate for a currency from the currently loaded local database. */
+export async function getLatestLocalCurrencyRate(file: File, currency: string): Promise<CurrencyRate> {
+  const SQL = await getSqlJs()
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  if (!hasSqliteHeader(bytes)) {
+    throw new Error('Fisierul selectat nu are antet SQLite valid.')
+  }
+
+  const db = new SQL.Database(bytes)
+  try {
+    const row = db.exec(
+      `SELECT "Value", "refCurrency", "Date" FROM "currencies" WHERE UPPER(TRIM("Currency")) = ${quoteSqlString(currency.toUpperCase())} ORDER BY CAST("Date" AS REAL) DESC LIMIT 1;`,
+    )[0]?.values[0]
+    const value = Number(String(row?.[0] ?? '').replace(',', '.'))
+    const referenceCurrency = String(row?.[1] ?? '').trim().toUpperCase()
+    if (!row || row[2] == null || String(row[2]).trim() === '' || !Number.isFinite(Number(row[2])) || !Number.isFinite(value) || value <= 0 || !referenceCurrency) {
+      throw new Error(`Curs valutar lipsa sau invalid pentru ${currency}.`)
+    }
+    return { value, referenceCurrency, date: Number(row[2]) }
+  } finally {
+    db.close()
+  }
 }
 
 function normalizeValue(value: unknown): string {
@@ -212,10 +241,7 @@ function loadSettingsRowsByType(
   const nameColumn = pickColumn(['name', 'value', 'account', 'data', 'settingvalue'], ['type'])
   const descriptionColumn = pickColumn(['description', 'desc', 'details'], ['type', nameColumn ?? ''])
   const subTypeColumn = pickColumn(['subtype', 'sub_type'], ['type', nameColumn ?? '', descriptionColumn ?? ''])
-  const currencyColumn = pickColumn(
-    ['currency', 'currenry'],
-    ['type', nameColumn ?? '', descriptionColumn ?? '', subTypeColumn ?? ''],
-  )
+  const currencyColumn = settingsColumns.find((columnName) => ['currency', 'currenry'].includes(columnName.toLowerCase()))
   const boEnabledColumn = pickColumn(
     ['boenabled', 'bo_enabled', 'enabled', 'isenabled'],
     ['type', nameColumn ?? '', descriptionColumn ?? '', subTypeColumn ?? '', currencyColumn ?? ''],
@@ -258,6 +284,9 @@ function loadSettingsMenuValues(db: InstanceType<SqlJsStatic['Database']>): Sett
     events: loadSettingsRowsByType(db, 'events'),
     incomes: loadSettingsRowsByType(db, 'incomes'),
     currencies: loadSettingsRowsByType(db, 'currencies'),
+    basecurrency: loadSettingsRowsByType(db, 'basecurrency'),
+    referencecurrency: loadSettingsRowsByType(db, 'referencecurrency'),
+    fix: loadSettingsRowsByType(db, 'fix'),
   }
 }
 
