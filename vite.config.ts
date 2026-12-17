@@ -20,7 +20,11 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate'
+      registerType: 'autoUpdate',
+      manifest: {
+        theme_color: '#ffffff',
+        background_color: '#ffffff',
+      },
     })
   ]
 })

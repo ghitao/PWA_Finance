@@ -36,6 +36,9 @@ const VALUE_SUM_FORMATTER = new Intl.NumberFormat('ro-RO', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 })
+const TRANSACTION_AMOUNT_FORMATTER = new Intl.NumberFormat('ro-RO', {
+  maximumFractionDigits: 2,
+})
 const EXCHANGE_RATE_FORMATTER = new Intl.NumberFormat('en-US', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
@@ -603,6 +606,16 @@ function App() {
   const [dashboardIncludeAssetExpenses, setDashboardIncludeAssetExpenses] = useState(false)
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
   const sqliteInputRef = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    const closeTransactionMenusOutside = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest('.transaction-mobile-actions')) return
+      document.querySelectorAll<HTMLDetailsElement>('.transaction-mobile-actions[open]').forEach((menu) => {
+        menu.open = false
+      })
+    }
+    document.addEventListener('pointerdown', closeTransactionMenusOutside)
+    return () => document.removeEventListener('pointerdown', closeTransactionMenusOutside)
+  }, [])
   const hasTransactionsTable = dbTables.some((tableName) => tableName.toLowerCase() === 'transactions')
   const hasDbSource = isRemoteSource || selectedDbFile !== null
   const currencies: CurrencyLabels = {
@@ -850,6 +863,9 @@ function App() {
   const trDestinationIndex = getColumnIndex(transactionsColumns, 'trDestination')
   const trDescriptionIndex = getColumnIndex(transactionsColumns, 'trDescription')
   const trValueIndex = getColumnIndex(transactionsColumns, 'trValue')
+  const trValueBaseIndex = getColumnIndex(transactionsColumns, 'trValueBase')
+  const trValueRefIndex = getColumnIndex(transactionsColumns, 'trValueRef')
+  const trCurrencyIndex = getColumnIndex(transactionsColumns, 'trCurrency')
   const trCurrencyDestIndex = getColumnIndex(transactionsColumns, 'trCurrency_Dest')
   const transactionDisplayRows = transactionsRows.map((row) => {
     const dateValue = trDateIndex >= 0 ? formatTrDateValue(row[trDateIndex] ?? '') : ''
@@ -858,8 +874,22 @@ function App() {
     const forValue = trDestinationIndex >= 0 ? row[trDestinationIndex] ?? '' : ''
     const descriptionValue = trDescriptionIndex >= 0 ? row[trDescriptionIndex] ?? '' : ''
     const valuePart = trValueIndex >= 0 ? row[trValueIndex] ?? '' : ''
-    const currencyPart = trCurrencyDestIndex >= 0 ? row[trCurrencyDestIndex] ?? '' : ''
+    const currencyPart = (trCurrencyIndex >= 0 ? row[trCurrencyIndex] ?? '' : '') ||
+      (trCurrencyDestIndex >= 0 ? row[trCurrencyDestIndex] ?? '' : '')
     const combinedValue = [valuePart, currencyPart].filter(Boolean).join(' ')
+    const baseCurrency = currencyLabel(settingsMenuValues.basecurrency, '').toUpperCase()
+    const referenceCurrency = currencyLabel(settingsMenuValues.referencecurrency, '').toUpperCase()
+    const formatAmount = (raw: string) => {
+      const amount = Number(raw.trim().replaceAll(' ', '').replace(',', '.'))
+      return Number.isFinite(amount) ? TRANSACTION_AMOUNT_FORMATTER.format(amount) : raw
+    }
+    const secondaryValues = [
+      { raw: trValueBaseIndex >= 0 ? row[trValueBaseIndex] ?? '' : '', currency: baseCurrency },
+      { raw: trValueRefIndex >= 0 ? row[trValueRefIndex] ?? '' : '', currency: referenceCurrency },
+    ]
+      .filter(({ raw, currency }) => raw.trim() && currency && currency !== currencyPart.toUpperCase())
+      .filter((entry, index, entries) => entries.findIndex((other) => other.currency === entry.currency) === index)
+      .map(({ raw, currency }) => `${formatAmount(raw)} ${currency}`)
     const idIndex = getColumnIndex(transactionsColumns, 'id')
 
     return {
@@ -872,6 +902,7 @@ function App() {
       for: forValue,
       description: descriptionValue,
       value: combinedValue,
+      secondaryValue: secondaryValues.join(' / '),
     }
   })
   const transactionsStart = transactionsTotalRows === 0 ? 0 : transactionsOffset + 1
@@ -2698,12 +2729,15 @@ function App() {
                           <span className='finance-mobile-type'>{row.typeInitials}</span>
                         </div>
                         <div className='finance-mobile-account'>{row.account || '-'}</div>
-                        <div className='finance-mobile-value'>{row.value || '-'}</div>
+                        <div className='finance-mobile-value'>
+                          <div>{row.value || '-'}</div>
+                          {row.secondaryValue && <div className='finance-secondary-value'>{row.secondaryValue}</div>}
+                        </div>
                         <div className='finance-mobile-description'>{row.description || '-'}</div>
                         <div className='finance-mobile-date'>{row.date || '-'}</div>
                         {isRemoteSource && (
                           <details
-                            className='finance-mobile-actions'
+                            className='finance-mobile-actions transaction-mobile-actions'
                             name='transaction-actions'
                             onKeyDown={(event) => {
                               if (event.key === 'Escape') {
@@ -2801,7 +2835,12 @@ function App() {
                               textAlign: cellIndex === 4 ? 'right' : 'left',
                             }}
                           >
-                            {cellValue}
+                            {cellIndex === 4 ? (
+                              <>
+                                <div>{cellValue}</div>
+                                {row.secondaryValue && <div className='finance-secondary-value'>{row.secondaryValue}</div>}
+                              </>
+                            ) : cellValue}
                           </td>
                         ))}
                         {isRemoteSource && (

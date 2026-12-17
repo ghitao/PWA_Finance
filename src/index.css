@@ -19,7 +19,7 @@
 
   font: 18px/145% var(--sans);
   letter-spacing: 0.18px;
-  color-scheme: light dark;
+  color-scheme: light;
   color: var(--text);
   background: var(--bg);
   font-synthesis: none;
@@ -29,28 +29,6 @@
 
   @media (max-width: 1024px) {
     font-size: 16px;
-  }
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #9ca3af;
-    --text-h: #f3f4f6;
-    --bg: #16171d;
-    --border: #2e303a;
-    --card-row-bg-odd: #1a1c23;
-    --card-row-bg-even: #20232b;
-    --code-bg: #1f2028;
-    --accent: #c084fc;
-    --accent-bg: rgba(192, 132, 252, 0.15);
-    --accent-border: rgba(192, 132, 252, 0.5);
-    --social-bg: rgba(47, 48, 58, 0.5);
-    --shadow:
-      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
-  }
-
-  #social .button-icon {
-    filter: invert(1) brightness(2);
   }
 }
 
@@ -68,6 +46,7 @@
 
 body {
   margin: 0;
+  background: #fff;
 }
 
 h1,
@@ -141,6 +120,13 @@ code {
 .finance-table-th,
 .finance-table-td {
   font-size: 0.95rem;
+}
+.finance-secondary-value {
+  margin-top: 3px;
+  color: #666;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.2;
 }
 
 .finance-mobile-cards {
@@ -321,13 +307,13 @@ code {
   }
 
   .finance-mobile-type-badge--red {
-    background: rgba(220, 38, 38, 0.12);
-    border-color: rgba(220, 38, 38, 0.45);
+    background: #fecaca;
+    border-color: #dc2626;
   }
 
   .finance-mobile-type-badge--green {
-    background: rgba(22, 163, 74, 0.14);
-    border-color: rgba(22, 163, 74, 0.48);
+    background: #bbf7d0;
+    border-color: #16a34a;
   }
 
   .finance-mobile-type-badge--orange {
@@ -336,8 +322,8 @@ code {
   }
 
   .finance-mobile-type-badge--blue {
-    background: rgba(37, 99, 235, 0.14);
-    border-color: rgba(37, 99, 235, 0.48);
+    background: #bfdbfe;
+    border-color: #2563eb;
   }
 
   .finance-mobile-type {
@@ -439,7 +425,7 @@ code {
     padding: 4px;
     border: 1px solid var(--border);
     border-radius: 8px;
-    background: #1f2937;
+    background: #fff;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
   }
 
@@ -450,9 +436,9 @@ code {
     padding: 8px 12px;
     border: 0;
     border-radius: 4px;
-    background: #1f2937;
-    color: #fff !important;
-    -webkit-text-fill-color: #fff !important;
+    background: #fff;
+    color: #111 !important;
+    -webkit-text-fill-color: #111 !important;
     text-align: left;
   }
 
@@ -665,9 +651,9 @@ code {
 .monthly-bar { position: relative; height: 34px; background: #eef0f3; border-radius: 6px; overflow: hidden; }
 .monthly-bar--ref { height: 22px; }
 .monthly-bar__fill { position: absolute; inset: 0 auto 0 0; border-radius: 6px; transition: width 0.3s; }
-.monthly-bar__fill--income { background: #8fd19e; }
-.monthly-bar__fill--expense { background: #f1a1a1; }
-.monthly-bar__fill--budget { background: #9cc2f5; }
+.monthly-bar__fill--income { background: #86efac; }
+.monthly-bar__fill--expense { background: #fca5a5; }
+.monthly-bar__fill--budget { background: #93c5fd; }
 .monthly-bar__fill--saved { background: #c6b3eb; }
 .monthly-bar--ref .monthly-bar__fill { opacity: 0.7; }
 .monthly-bar__value { position: relative; display: flex; align-items: center; height: 100%; padding: 0 8px; font-size: 13px; color: #111; }
