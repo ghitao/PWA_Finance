@@ -6,6 +6,9 @@ import type {
   SettingsMenuValues,
   TransactionsPreview,
 } from '../sqlite/localSqlite'
+import { currencyDateMatches, currencyDateTimestamp } from '../sqlite/currencyDate'
+import { selectLatestCurrencyRows, type LatestCurrencyRow } from '../sqlite/currencyRows'
+import { finishFixerLog, setFixerLogProviderError, startFixerLog } from './fixerLog'
 
 // In dev, VITE_DB_API_URL=/db-api goes through the Vite proxy (no CORS issues).
 // In production it points directly to the n8n webhook (CORS must be enabled there).
@@ -27,6 +30,7 @@ export function getStoredDbApiKey(): string {
 
 export function storeDbApiKey(apiKey: string): void {
   window.localStorage.setItem(DB_API_KEY_STORAGE_KEY, apiKey)
+  clearDashboardCache()
 }
 
 function buildHeaders(): Record<string, string> {
@@ -71,6 +75,35 @@ export type ItemsPage = {
 /** Server-side max page size. */
 export const DB_API_MAX_LIMIT = 500
 
+// Dashboard reads may recur when navigating or under React StrictMode.
+const DASHBOARD_CACHE_TTL_MS = 30_000
+const DASHBOARD_CACHE_MAX_ENTRIES = 256
+type DashboardCacheEntry = { promise: Promise<ItemsPage>; expiresAt: number | null }
+const dashboardRequests = new Map<string, DashboardCacheEntry>()
+
+function clearDashboardCache(): void {
+  dashboardRequests.clear()
+}
+
+function getDashboardItemsPage(request: GetItemsRequest): Promise<ItemsPage> {
+  const key = JSON.stringify([DB_API_URL, getStoredDbApiKey().trim(), request])
+  const cached = dashboardRequests.get(key)
+  if (cached && (cached.expiresAt === null || cached.expiresAt > Date.now())) return cached.promise
+  if (cached) dashboardRequests.delete(key)
+  const entry: DashboardCacheEntry = { promise: getItemsPage(request), expiresAt: null }
+  dashboardRequests.set(key, entry)
+  while (dashboardRequests.size > DASHBOARD_CACHE_MAX_ENTRIES) {
+    const oldest = dashboardRequests.keys().next().value
+    if (oldest === undefined) break
+    dashboardRequests.delete(oldest)
+  }
+  void entry.promise.then(
+    () => { if (dashboardRequests.get(key) === entry) entry.expiresAt = Date.now() + DASHBOARD_CACHE_TTL_MS },
+    () => { if (dashboardRequests.get(key) === entry) dashboardRequests.delete(key) },
+  )
+  return entry.promise
+}
+
 type DbApiPayload = {
   ok?: boolean
   data?: unknown
@@ -99,6 +132,9 @@ const SETTINGS_TYPES = [
   'basecurrency',
   'referencecurrency',
   'fix',
+  'dashboard preferences',
+  'advisor preferences',
+  'fixerio_key',
 ] as const
 
 // ---------- low level ----------
@@ -236,24 +272,156 @@ function getField(row: ApiRow, ...names: string[]): unknown {
   return matchingKey ? row[matchingKey] : undefined
 }
 
-/** Fetches the latest rate, expressed as currency units per reference currency unit. */
-export async function getLatestRemoteCurrencyRate(currency: string): Promise<CurrencyRate> {
-  const [row] = await getItems({
-    table: 'currencies',
-    filters: { Currency: currency },
-    orderBy: 'Date',
-    orderDir: 'DESC',
-    page: 1,
-    limit: 1,
-  })
-  const value = row ? toOptionalNumber(getField(row, 'Value')) : undefined
-  const date = row ? toOptionalNumber(getField(row, 'Date')) : undefined
-  const referenceCurrency = row ? String(getField(row, 'refCurrency') ?? '').trim().toUpperCase() : ''
-  const returnedCurrency = row ? String(getField(row, 'Currency') ?? '').trim().toUpperCase() : ''
-  if (value === undefined || value <= 0 || date === undefined || !referenceCurrency || returnedCurrency !== currency.toUpperCase()) {
-    throw new Error(`Curs valutar lipsa sau invalid pentru ${currency}.`)
+/** Read all currency pages so mixed date formats cannot distort the latest five. */
+export async function getLatestRemoteCurrencyRows(): Promise<LatestCurrencyRow[]> {
+  const rows: Array<{ date: unknown; referenceCurrency: unknown; currency: unknown; value: unknown }> = []
+  for (let page = 1; page <= 100; page += 1) {
+    const result = await getDashboardItemsPage({ table: 'currencies', orderBy: 'Date', orderDir: 'DESC', page, limit: DB_API_MAX_LIMIT })
+    rows.push(...result.rows.map((row) => ({
+      date: getField(row, 'Date'), referenceCurrency: getField(row, 'refCurrency'),
+      currency: getField(row, 'Currency'), value: getField(row, 'Value'),
+    })))
+    if (result.totalPages !== undefined ? page >= result.totalPages : result.rows.length < DB_API_MAX_LIMIT) {
+      return selectLatestCurrencyRows(rows)
+    }
   }
-  return { value, referenceCurrency, date }
+  throw new Error('Prea multe cursuri pentru a afisa ultimele cinci in siguranta.')
+}
+
+const pendingCurrencyRates = new Map<string, Promise<CurrencyRate>>()
+type PendingRate = {
+  code: string
+  resolve: (rate: CurrencyRate) => void
+  reject: (error: unknown) => void
+}
+type RateBatch = { day: string; fixerKey: string; items: PendingRate[] }
+const pendingRateBatches = new Map<string, RateBatch>()
+
+/** Deduplicate lookups and collect currencies requested in the same event-loop turn. */
+export function getRemoteCurrencyRate(currency: string, day: string, fixerKey: string): Promise<CurrencyRate> {
+  const code = currency.trim().toUpperCase()
+  let date: number
+  try {
+    date = currencyDateTimestamp(day)
+    if (!/^[A-Z]{3}$/.test(code)) throw new Error('Moneda pentru conversie este invalida.')
+  } catch (error) {
+    return Promise.reject(error)
+  }
+  if (code === 'EUR') return Promise.resolve({ value: 1, referenceCurrency: 'EUR', date })
+  const batchKey = JSON.stringify([DB_API_URL, getStoredDbApiKey(), day, fixerKey])
+  const key = JSON.stringify([batchKey, code])
+  const pending = pendingCurrencyRates.get(key)
+  if (pending) return pending
+  let batch = pendingRateBatches.get(batchKey)
+  if (!batch) {
+    batch = { day, fixerKey, items: [] }
+    pendingRateBatches.set(batchKey, batch)
+    const currentBatch = batch
+    setTimeout(() => { void flushCurrencyBatch(batchKey, currentBatch) }, 0)
+  }
+  const request = new Promise<CurrencyRate>((resolve, reject) => batch.items.push({ code, resolve, reject }))
+  pendingCurrencyRates.set(key, request)
+  void request.then(
+    () => { if (pendingCurrencyRates.get(key) === request) pendingCurrencyRates.delete(key) },
+    () => { if (pendingCurrencyRates.get(key) === request) pendingCurrencyRates.delete(key) },
+  )
+  return request
+}
+
+/** A cache error is not a cache miss: never spend a Fixer request on failed lookups. */
+async function findStoredCurrencyRate(code: string, day: string): Promise<CurrencyRate | null> {
+  const date = currencyDateTimestamp(day)
+  for (let page = 1; page <= 100; page += 1) {
+    const result = await getItemsPage({
+      table: 'currencies', filters: { Currency: code }, orderBy: 'Date', orderDir: 'DESC',
+      page, limit: DB_API_MAX_LIMIT,
+    })
+    const row = result.rows.find((item) =>
+      String(getField(item, 'Currency') ?? '').trim().toUpperCase() === code &&
+      String(getField(item, 'refCurrency') ?? '').trim().toUpperCase() === 'EUR' &&
+      currencyDateMatches(getField(item, 'Date'), day),
+    )
+    if (row) {
+      const value = toOptionalNumber(getField(row, 'Value'))
+      if (value === undefined || value <= 0) throw new Error(`Cursul EUR/${code} pentru ${day} este invalid in currencies.`)
+      return { value, referenceCurrency: 'EUR', date }
+    }
+    if (result.totalPages !== undefined ? page >= result.totalPages : result.rows.length < DB_API_MAX_LIMIT) break
+    if (page === 100) throw new Error('Prea multe cursuri pentru a verifica baza locala. Conversia a fost oprita.')
+  }
+  return null
+}
+
+async function flushCurrencyBatch(batchKey: string, batch: RateBatch): Promise<void> {
+  const missing: PendingRate[] = []
+  // Include new currencies that arrive while the database lookups are in progress.
+  while (batch.items.length > 0) {
+    const items = batch.items.splice(0)
+    await Promise.all(items.map(async (item) => {
+      try {
+        const rate = await findStoredCurrencyRate(item.code, batch.day)
+        if (rate) item.resolve(rate)
+        else missing.push(item)
+      } catch (error) {
+        item.reject(error)
+      }
+    }))
+  }
+  if (pendingRateBatches.get(batchKey) === batch) pendingRateBatches.delete(batchKey)
+  if (missing.length === 0) return
+  try {
+    await fetchCurrencyBatch(missing, batch.day, batch.fixerKey)
+  } catch (error) {
+    missing.forEach((item) => item.reject(error))
+  }
+}
+
+/** Fetch all missing rates together and confirm each database write before using it. */
+async function fetchCurrencyBatch(items: PendingRate[], day: string, fixerKey: string): Promise<void> {
+  const date = currencyDateTimestamp(day)
+  if (!fixerKey.trim()) throw new Error('Lipseste cheia FixerIO_Key din Settings.')
+  const url = new URL(`https://data.fixer.io/api/${day}`)
+  url.searchParams.set('access_key', fixerKey.trim())
+  url.searchParams.set('base', 'EUR')
+  const currencies = items.map((item) => item.code).sort()
+  url.searchParams.set('symbols', currencies.join(','))
+  const logId = startFixerLog(day, 'EUR', currencies)
+  let response: Response
+  try {
+    response = await fetch(url, { cache: 'no-store', referrerPolicy: 'no-referrer' })
+  } catch {
+    finishFixerLog(logId, 'network-error')
+    throw new Error('Fixer.io nu poate fi accesat prin HTTPS din browser. Verifica reteaua, CORS si abonamentul Fixer.')
+  }
+  finishFixerLog(logId, response.status)
+  if (!response.ok) throw new Error(`Fixer.io a raspuns cu HTTP ${response.status}.`)
+  let payload: { success?: boolean; date?: string; base?: string; rates?: Record<string, unknown>; error?: { code?: number } }
+  try {
+    payload = await response.json()
+  } catch {
+    throw new Error('Fixer.io a returnat un raspuns invalid.')
+  }
+  if (payload?.success !== true) {
+    if (typeof payload?.error?.code === 'number' && Number.isFinite(payload.error.code)) {
+      setFixerLogProviderError(logId, payload.error.code)
+    }
+    throw new Error(`Fixer.io a refuzat cererea${payload?.error?.code ? ` (cod ${payload.error.code})` : ''}.`)
+  }
+  if (payload.date !== day || payload.base?.toUpperCase() !== 'EUR') {
+    throw new Error(`Fixer.io a returnat o data sau o moneda de baza invalida pentru ${day}.`)
+  }
+  await Promise.all(items.map(async (item) => {
+    try {
+      const value = toOptionalNumber(payload.rates?.[item.code])
+      if (value === undefined || value <= 0) throw new Error(`Fixer.io a returnat un curs invalid pentru EUR/${item.code} la ${day}.`)
+      await writeTransaction({ action: 'addItem', table: 'currencies', fields: {
+        Currency: item.code, refCurrency: 'EUR', Date: String(date), Value: String(value),
+      } }, 'Cursul valutar nu a fost salvat')
+      item.resolve({ value, referenceCurrency: 'EUR', date })
+    } catch (error) {
+      item.reject(error)
+    }
+  }))
 }
 
 function toText(value: unknown): string {
@@ -348,6 +516,7 @@ export function clearRemoteDbCache(): void {
   cache.availableTrEvents = new Set()
   cache.distinctLoaded = false
   cache.transactionsByRequest.clear()
+  clearDashboardCache()
 }
 
 
@@ -379,7 +548,7 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
   } catch (error) {
     // Don't block transactions if settings fail; not cached -> retried on the next request.
     console.warn('db-api: incarcarea settings a esuat, continui fara setari.', error)
-    return { accounts: [], partner_accounts: [], categories: [], events: [], incomes: [], currencies: [], basecurrency: [], referencecurrency: [], fix: [] }
+    return { accounts: [], partner_accounts: [], categories: [], events: [], incomes: [], currencies: [], basecurrency: [], referencecurrency: [], fix: [], 'dashboard preferences': [], 'advisor preferences': [], fixerio_key: [] }
   }
 
   const grouped: SettingsMenuValues = {
@@ -392,6 +561,9 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
     basecurrency: [],
     referencecurrency: [],
     fix: [],
+    'dashboard preferences': [],
+    'advisor preferences': [],
+    fixerio_key: [],
   }
 
   for (const row of rows) {
@@ -421,6 +593,11 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
   return grouped
 }
 
+export async function reloadRemoteSettings(): Promise<SettingsMenuValues> {
+  cache.settings = null
+  return loadRemoteSettings()
+}
+
 /** Inserts one row into `transactions`; the server must explicitly confirm success. */
 export function addTransaction(fields: Record<string, string>): Promise<void> {
   return writeTransaction({ action: 'addItem', table: 'transactions', fields }, 'Nota nu a fost salvata')
@@ -439,27 +616,33 @@ export async function deleteTransaction(id: number): Promise<void> {
 }
 
 async function writeTransaction(body: Record<string, unknown>, failMessage: string): Promise<void> {
-  const response = await fetch(DB_API_URL, {
-    method: 'POST',
-    headers: buildHeaders(),
-    body: JSON.stringify(body),
-    cache: 'no-store',
-  })
-  const text = await response.text()
-  let payload: DbApiPayload | undefined
+  // An ambiguous write response may still mean the server changed data.
+  clearDashboardCache()
   try {
-    const json: unknown = JSON.parse(text)
-    payload = (Array.isArray(json) ? json[0] : json) as DbApiPayload | undefined
-  } catch {
-    // Missing or malformed responses cannot confirm a write.
+    const response = await fetch(DB_API_URL, {
+      method: 'POST',
+      headers: buildHeaders(),
+      body: JSON.stringify(body),
+      cache: 'no-store',
+    })
+    const text = await response.text()
+    let payload: DbApiPayload | undefined
+    try {
+      const json: unknown = JSON.parse(text)
+      payload = (Array.isArray(json) ? json[0] : json) as DbApiPayload | undefined
+    } catch {
+      // Missing or malformed responses cannot confirm a write.
+    }
+    if (!response.ok || payload?.ok !== true) {
+      const reason = payload?.error ?? payload?.message
+      const detail = reason ? String(reason) : text.trim().slice(0, 300)
+      throw new Error(`${failMessage}${!response.ok ? ` (HTTP ${response.status})` : ''}${detail ? `: ${detail}` : '.'}`)
+    }
+    // Cached transaction pages are now stale.
+    cache.transactionsByRequest.clear()
+  } finally {
+    clearDashboardCache()
   }
-  if (!response.ok || payload?.ok !== true) {
-    const reason = payload?.error ?? payload?.message
-    const detail = reason ? String(reason) : text.trim().slice(0, 300)
-    throw new Error(`${failMessage}${!response.ok ? ` (HTTP ${response.status})` : ''}${detail ? `: ${detail}` : '.'}`)
-  }
-  // Cached transaction pages are now stale.
-  cache.transactionsByRequest.clear()
 }
 
 /** Updates only boEnabled on a settings row; the server must explicitly confirm success. */
@@ -492,6 +675,129 @@ export async function updateSettingEnabled(id: number, enabled: boolean): Promis
       settingsAtRequest[type] = settingsAtRequest[type].map((entry) =>
         entry.id === id ? { ...entry, boEnabled: enabled } : entry,
       )
+    }
+  }
+}
+
+export type EditableSettingFields = {
+  Name: string
+  Description: string
+  Type: string
+  subType: string
+}
+
+export type NewSettingFields = EditableSettingFields & {
+  Currency: string
+  boEnabled: '1' | '0'
+}
+
+/** Inserts a settings row; the server must explicitly confirm success. */
+export async function addSetting(fields: NewSettingFields): Promise<void> {
+  const type = fields.Type.trim().toLowerCase() as (typeof SETTINGS_TYPES)[number]
+  if (!SETTINGS_TYPES.includes(type)) throw new Error('Categoria selectata nu este valida.')
+  if (!fields.Name.trim()) throw new Error('Name nu poate fi gol.')
+
+  const response = await fetch(DB_API_URL, {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({
+      action: 'addItem',
+      table: 'settings',
+      fields: {
+        Name: fields.Name.trim(),
+        Description: fields.Description.trim(),
+        Type: fields.Type.trim(),
+        subType: fields.subType.trim(),
+        Currency: fields.Currency.trim(),
+        boEnabled: fields.boEnabled,
+      },
+    }),
+    cache: 'no-store',
+  })
+  const text = await response.text()
+  let payload: DbApiPayload | undefined
+  try {
+    const json: unknown = JSON.parse(text)
+    payload = (Array.isArray(json) ? json[0] : json) as DbApiPayload | undefined
+  } catch {
+    // Missing or malformed responses cannot confirm a write.
+  }
+  if (!response.ok || payload?.ok !== true) {
+    const reason = payload?.error ?? payload?.message
+    const detail = reason ? String(reason) : text.trim().slice(0, 300)
+    throw new Error(`Setarea nu a fost creata${!response.ok ? ` (HTTP ${response.status})` : ''}${detail ? `: ${detail}` : '.'}`)
+  }
+  cache.settings = null
+  cache.transactionsByRequest.clear()
+}
+
+/** Deletes a settings row; the server must explicitly confirm success. */
+export async function deleteSetting(id: number): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Setarea nu are un ID valid.')
+  const response = await fetch(DB_API_URL, {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({ action: 'deleteItem', table: 'settings', id }),
+    cache: 'no-store',
+  })
+  const text = await response.text()
+  let payload: DbApiPayload | undefined
+  try {
+    const json: unknown = JSON.parse(text)
+    payload = (Array.isArray(json) ? json[0] : json) as DbApiPayload | undefined
+  } catch {
+    // Missing or malformed responses cannot confirm a write.
+  }
+  if (!response.ok || payload?.ok !== true) {
+    const reason = payload?.error ?? payload?.message
+    const detail = reason ? String(reason) : text.trim().slice(0, 300)
+    throw new Error(`Setarea nu a fost stearsa${!response.ok ? ` (HTTP ${response.status})` : ''}${detail ? `: ${detail}` : '.'}`)
+  }
+  cache.settings = null
+  cache.transactionsByRequest.clear()
+}
+
+/** Updates editable fields on a settings row, requiring explicit API confirmation. */
+export async function updateSettingDetails(id: number, fields: EditableSettingFields): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Setarea nu are un ID valid.')
+  const type = fields.Type.trim().toLowerCase() as (typeof SETTINGS_TYPES)[number]
+  if (!SETTINGS_TYPES.includes(type)) throw new Error('Categoria selectata nu este valida.')
+
+  const settingsAtRequest = cache.settings
+  const response = await fetch(DB_API_URL, {
+    method: 'POST',
+    headers: buildHeaders(),
+    body: JSON.stringify({ action: 'updateItem', table: 'settings', id, fields: { ...fields, Type: fields.Type.trim() } }),
+    cache: 'no-store',
+  })
+  const text = await response.text()
+  let payload: DbApiPayload | undefined
+  try {
+    const json: unknown = JSON.parse(text)
+    payload = (Array.isArray(json) ? json[0] : json) as DbApiPayload | undefined
+  } catch {
+    // Missing or malformed responses cannot confirm a write.
+  }
+  if (!response.ok || payload?.ok !== true) {
+    const reason = payload?.error ?? payload?.message
+    const detail = reason ? String(reason) : text.trim().slice(0, 300)
+    throw new Error(`Setarea nu a fost actualizata${!response.ok ? ` (HTTP ${response.status})` : ''}${detail ? `: ${detail}` : '.'}`)
+  }
+
+  if (settingsAtRequest && cache.settings === settingsAtRequest) {
+    const previousEntry = SETTINGS_TYPES.flatMap((settingType) => settingsAtRequest[settingType]).find((entry) => entry.id === id)
+    if (previousEntry) {
+      const updatedEntry: SettingsMenuEntry = {
+        ...previousEntry,
+        name: fields.Name.trim(),
+        description: fields.Description.trim(),
+        subType: fields.subType.trim(),
+      }
+      for (const settingType of SETTINGS_TYPES) {
+        settingsAtRequest[settingType] = settingsAtRequest[settingType].filter((entry) => entry.id !== id)
+      }
+      settingsAtRequest[type].push(updatedEntry)
+      settingsAtRequest[type].sort((a, b) => a.name.localeCompare(b.name))
     }
   }
 }
@@ -622,7 +928,7 @@ async function getPeriodTotals(start: Date, end: Date, includeAssetExpenses: boo
   const endDate = String(end.getTime())
   const pages = await Promise.all(
     MONTHLY_TYPES.map(({ trType }) =>
-      getItemsPage({
+      getDashboardItemsPage({
         table: 'transactions',
         // Include Asset Expenses checked -> no boRemindMe filter; unchecked -> only boRemindMe = '0'.
         filters: includeAssetExpenses ? { trType } : { trType, boRemindMe: '0' },
@@ -657,7 +963,7 @@ export type AccountTotal = { name: string; base: number; ref: number }
 export async function getAccountTotals(accountNames: string[]): Promise<AccountTotal[]> {
   return Promise.all(
     accountNames.map(async (name) => {
-      const page = await getItemsPage({
+      const page = await getDashboardItemsPage({
         table: 'transactions',
         filters: { trSource: name },
         page: 1,

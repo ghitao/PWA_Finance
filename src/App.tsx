@@ -1,16 +1,25 @@
-import { type ChangeEvent, useEffect, useRef, useState } from 'react'
-import { getLatestLocalCurrencyRate, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
+import { type ChangeEvent, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
+import { getLatestLocalCurrencyRows, getLocalCurrencyRate, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
+import { currencyDateTimestamp } from './sqlite/currencyDate'
+import type { LatestCurrencyRow } from './sqlite/currencyRows'
+import { getFixerLog, subscribeFixerLog } from './api/fixerLog'
 import {
   clearRemoteDbCache,
   DB_API_URL,
   getAccountTotals,
-  getLatestRemoteCurrencyRate,
+  getLatestRemoteCurrencyRows,
+  getRemoteCurrencyRate,
   getMonthlyTotals,
   getYearlyTotals,
   getStoredDbApiKey,
   inspectRemoteDb,
+  reloadRemoteSettings,
   storeDbApiKey,
   updateSettingEnabled,
+  updateSettingDetails,
+  addSetting,
+  deleteSetting,
   addTransaction,
   updateTransaction,
   deleteTransaction,
@@ -19,10 +28,18 @@ import {
   type MonthlyTotalsKey,
 } from './api/dbApi'
 
-type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'setari' | 'new-note'
+type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'setari' | 'new-note' | 'fixer-log'
+const MENU_TITLES: Record<MenuItem, string> = {
+  'new-note': 'New Note',
+  dashboard: 'Dashboard',
+  tranzactii: 'Transactions',
+  setari: 'Settings',
+  comenzi: 'Commands',
+  'fixer-log': 'FixerLog',
+}
 type SortColumn = 'date' | 'value'
 type SortDirection = 'asc' | 'desc'
-type SettingsSubmenuKey = 'accounts' | 'partner_accounts' | 'categories' | 'events' | 'incomes' | 'currencies'
+type SettingsSubmenuKey = 'accounts' | 'partner_accounts' | 'categories' | 'events' | 'incomes' | 'currencies' | 'basecurrency' | 'referencecurrency' | 'fix' | 'dashboard preferences' | 'advisor preferences' | 'fixerio_key'
 type NewNoteSettingsKey = 'incomes' | 'accounts' | 'categories' | 'partner_accounts' | 'fix'
 const TRANSACTION_TABLE_HEADERS = ['Date', 'Type', 'For', 'Description', 'Value'] as const
 const DEFAULT_TRANSACTIONS_PAGE_SIZE = 100
@@ -44,6 +61,7 @@ const EXCHANGE_RATE_FORMATTER = new Intl.NumberFormat('en-US', {
   maximumFractionDigits: 2,
   useGrouping: false,
 })
+const LATEST_RATE_FORMATTER = new Intl.NumberFormat('en-US', { maximumFractionDigits: 8, useGrouping: false })
 const PERIOD_TOTAL_FORMATTER = new Intl.NumberFormat('ro-RO', {
   maximumFractionDigits: 0,
 })
@@ -62,6 +80,9 @@ const EMPTY_SETTINGS_MENU: InspectedDbInfo['settingsMenu'] = {
   basecurrency: [],
   referencecurrency: [],
   fix: [],
+  'dashboard preferences': [],
+  'advisor preferences': [],
+  fixerio_key: [],
 }
 
 function currencyLabel(entries: SettingsMenuEntry[], fallback: string): string {
@@ -76,7 +97,80 @@ const SETTINGS_SUBMENUS: Array<{ key: SettingsSubmenuKey; label: string }> = [
   { key: 'events', label: 'Events' },
   { key: 'incomes', label: 'Incomes' },
   { key: 'currencies', label: 'Currencies' },
+  { key: 'basecurrency', label: 'Base Currency' },
+  { key: 'referencecurrency', label: 'Reference Currency' },
+  { key: 'fix', label: 'Assets' },
+  { key: 'dashboard preferences', label: 'Dashboard Preferences' },
+  { key: 'advisor preferences', label: 'Advisor Preferences' },
+  { key: 'fixerio_key', label: 'FixerIO_Key' },
 ]
+const SETTINGS_SUBTYPE_OPTIONS: Partial<Record<SettingsSubmenuKey, string[]>> = {
+  accounts: ['cash', 'credit', 'debit', 'deposit'],
+  incomes: ['active', 'passive'],
+  fix: ['vehicle', 'property', 'furniture', 'household', 'electronics', 'jewelry', 'pension'],
+}
+
+function DesktopActionsMenu({ label, onEdit, onCopy, onDelete }: {
+  label: string
+  onEdit?: () => void
+  onCopy?: () => void
+  onDelete?: () => void
+}) {
+  const [position, setPosition] = useState<{ top: number; left: number } | null>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const hasUnavailableActions = !onEdit || !onCopy || !onDelete
+
+  useEffect(() => {
+    if (!position) return
+    const closeOutside = (event: PointerEvent) => {
+      const target = event.target
+      if (target instanceof Node && !triggerRef.current?.contains(target) && !menuRef.current?.contains(target)) setPosition(null)
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPosition(null)
+        triggerRef.current?.focus()
+      }
+    }
+    const closeOnMove = () => setPosition(null)
+    document.addEventListener('pointerdown', closeOutside)
+    document.addEventListener('keydown', closeOnEscape)
+    window.addEventListener('scroll', closeOnMove, true)
+    window.addEventListener('resize', closeOnMove)
+    return () => {
+      document.removeEventListener('pointerdown', closeOutside)
+      document.removeEventListener('keydown', closeOnEscape)
+      window.removeEventListener('scroll', closeOnMove, true)
+      window.removeEventListener('resize', closeOnMove)
+    }
+  }, [position])
+
+  const toggle = () => {
+    if (position) return setPosition(null)
+    const rect = triggerRef.current?.getBoundingClientRect()
+    if (!rect) return
+    const menuHeight = hasUnavailableActions ? 176 : 144
+    setPosition({
+      left: Math.max(8, Math.min(rect.right - 160, window.innerWidth - 168)),
+      top: Math.max(8, Math.min(rect.bottom, window.innerHeight - menuHeight - 8)),
+    })
+  }
+
+  return (
+    <>
+      <button ref={triggerRef} type='button' className='desktop-actions-trigger' aria-label={label} aria-haspopup='true' aria-expanded={Boolean(position)} onClick={toggle}>⋮</button>
+      {position && createPortal(
+        <div ref={menuRef} className='desktop-actions-menu' role='group' aria-label={label} style={{ top: position.top, left: position.left }}>
+          {([['Edit', onEdit], ['Copy', onCopy], ['Delete', onDelete]] as const).map(([name, action]) => (
+            <button key={name} type='button' disabled={!action} onClick={() => { setPosition(null); action?.() }}>{name}</button>
+          ))}
+          {hasUnavailableActions && <div className='desktop-actions-notice'>Unele actiuni nu sunt disponibile</div>}
+        </div>, document.body,
+      )}
+    </>
+  )
+}
 
 function parseDateValue(rawValue: string): Date | null {
   const numericValue = Number(rawValue)
@@ -202,58 +296,58 @@ const NEW_NOTE_TYPES = [
   { value: 'ASSET_ADJ', label: 'ASSET_ADJ (Assets value adjustment)', phrase: 'I adjust the value of', settingsKey: 'fix', background: '#e5efff' },
 ] as const
 
-function getLocalDateInputValue(): string {
-  const now = new Date()
-  const localDate = new Date(now.getTime() - now.getTimezoneOffset() * 60_000)
+function getLocalDateInputValueFromDate(date: Date): string {
+  const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
   return localDate.toISOString().slice(0, 10)
+}
+
+function getLocalDateInputValue(): string {
+  return getLocalDateInputValueFromDate(new Date())
 }
 
 type RateSource = File | 'remote' | null
 type RateCache = { source: RateSource; generation: number; rates: Map<string, Promise<CurrencyRate>> }
 
-function cachedCurrencyRate(cache: RateCache, source: RateSource, generation: number, currency: string): Promise<CurrencyRate> {
+function cachedCurrencyRate(cache: RateCache, source: RateSource, generation: number, currency: string, day: string, fixerKey: string): Promise<CurrencyRate> {
   if (cache.source !== source || cache.generation !== generation) {
     cache.source = source
     cache.generation = generation
     cache.rates.clear()
   }
-  const cached = cache.rates.get(currency)
+  const key = `${day}:${currency}`
+  const cached = cache.rates.get(key)
   if (cached) return cached
-  const request = source === 'remote'
-    ? getLatestRemoteCurrencyRate(currency)
-    : source ? getLatestLocalCurrencyRate(source, currency) : Promise.reject(new Error('Nu exista nicio sursa de date selectata.'))
-  cache.rates.set(currency, request)
+  const request = currency === 'EUR'
+    ? Promise.resolve().then(() => ({ value: 1, referenceCurrency: 'EUR', date: currencyDateTimestamp(day) }))
+    : source === 'remote' ? getRemoteCurrencyRate(currency, day, fixerKey)
+      : source ? getLocalCurrencyRate(source, currency, day) : Promise.reject(new Error('Nu exista nicio sursa de date selectata.'))
+  cache.rates.set(key, request)
   request.catch(() => {
-    if (cache.rates.get(currency) === request) cache.rates.delete(currency)
+    if (cache.rates.get(key) === request) cache.rates.delete(key)
   })
   return request
 }
 
 type CurrencyConversion = { multiplier: number; dates: number[] }
 
-async function currencyMultiplier(cache: RateCache, source: RateSource, generation: number, from: string, to: string): Promise<CurrencyConversion> {
+async function currencyMultiplier(cache: RateCache, source: RateSource, generation: number, from: string, to: string, day: string, fixerKey: string, transactionCurrencies: string): Promise<CurrencyConversion> {
   if (from === to) return { multiplier: 1, dates: [] }
-  const [fromResult, toResult] = await Promise.allSettled([
-    cachedCurrencyRate(cache, source, generation, from),
-    cachedCurrencyRate(cache, source, generation, to),
+  // Start all known transaction rates before awaiting any one currency.
+  for (const currency of transactionCurrencies.split(',').filter(Boolean)) {
+    void cachedCurrencyRate(cache, source, generation, currency, day, fixerKey)
+  }
+  const [fromRate, toRate] = await Promise.all([
+    cachedCurrencyRate(cache, source, generation, from, day, fixerKey),
+    cachedCurrencyRate(cache, source, generation, to, day, fixerKey),
   ])
-  // The reference currency is worth exactly one unit of itself, even without its own rate row.
-  const fromRate = fromResult.status === 'fulfilled' ? fromResult.value
-    : toResult.status === 'fulfilled' && toResult.value.referenceCurrency === from ? { value: 1, referenceCurrency: from }
-      : null
-  const toRate = toResult.status === 'fulfilled' ? toResult.value
-    : fromResult.status === 'fulfilled' && fromResult.value.referenceCurrency === to ? { value: 1, referenceCurrency: to }
-      : null
-  if (!fromRate) throw fromResult.status === 'rejected' ? fromResult.reason : new Error(`Curs lipsa pentru ${from}.`)
-  if (!toRate) throw toResult.status === 'rejected' ? toResult.reason : new Error(`Curs lipsa pentru ${to}.`)
   if (fromRate.referenceCurrency !== toRate.referenceCurrency) throw new Error('Cursurile au monede de referinta diferite.')
   return {
     multiplier: toRate.value / fromRate.value,
-    dates: [fromResult, toResult].flatMap((result) => result.status === 'fulfilled' ? [result.value.date] : []),
+    dates: [fromRate.date, toRate.date],
   }
 }
 
-function CurrencyConversionPreview({ amount, currency, base, reference, source, cache, generation, generationRef, showRates = false }: {
+function CurrencyConversionPreview({ amount, currency, base, reference, source, cache, generation, generationRef, day, fixerKey, transactionCurrencies, ready, showRates = false }: {
   amount: string
   currency: string
   base: string
@@ -262,11 +356,15 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
   cache: { current: RateCache }
   generation: number
   generationRef: { current: number }
+  day: string
+  fixerKey: string
+  transactionCurrencies: string
+  ready: boolean
   showRates?: boolean
 }) {
   const [retry, setRetry] = useState(0)
   const [result, setResult] = useState<{
-    currency: string; base: string; reference: string; source: RateSource; generation: number
+    currency: string; base: string; reference: string; source: RateSource; generation: number; day: string
     rates: Record<string, CurrencyConversion | null>
   } | null>(null)
   const targets = [...new Set([base, reference].filter((code) => code && code !== currency))]
@@ -274,30 +372,30 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
   useEffect(() => {
     let cancelled = false
     const targets = [...new Set([base, reference].filter((code) => code && code !== currency))]
-    if (!currency || targets.length === 0) return
+    if (!ready || !currency || !day || !amount.trim() || !Number.isFinite(Number(amount)) || Number(amount) === 0 || targets.length === 0) return
     void Promise.all(targets.map(async (target) => {
       try {
-        const conversion = await currencyMultiplier(cache.current, source, generation, currency, target)
+        const conversion = await currencyMultiplier(cache.current, source, generation, currency, target, day, fixerKey, transactionCurrencies)
         return [target, Number.isFinite(conversion.multiplier) && conversion.multiplier > 0 ? conversion : null] as const
       } catch {
         return [target, null] as const
       }
     })).then((rates) => {
       if (!cancelled && generation === generationRef.current) {
-        setResult({ currency, base, reference, source, generation, rates: Object.fromEntries(rates) })
+        setResult({ currency, base, reference, source, generation, day, rates: Object.fromEntries(rates) })
       }
     })
     return () => { cancelled = true }
-  }, [currency, base, reference, source, cache, generation, generationRef, retry])
+  }, [currency, base, reference, source, cache, generation, generationRef, day, fixerKey, transactionCurrencies, ready, amount, retry])
 
-  if (!currency || !amount.trim() || !Number.isFinite(Number(amount)) || targets.length === 0) return null
+  if (!ready || !currency || !day || !amount.trim() || !Number.isFinite(Number(amount)) || Number(amount) === 0 || targets.length === 0) return null
   const current = result?.currency === currency && result.base === base && result.reference === reference &&
-    result.source === source && result.generation === generation ? result : null
+    result.source === source && result.generation === generation && result.day === day ? result : null
   const hasError = current && targets.some((target) => current.rates[target] === null)
   const dates = [...new Set(targets.flatMap((target) => current?.rates[target]?.dates ?? [])
     .map((timestamp) => new Date(timestamp))
     .filter((date) => Number.isFinite(date.getTime()))
-    .map((date) => date.toISOString().slice(0, 10)))].sort()
+    .map((date) => getLocalDateInputValueFromDate(date)))].sort()
   return (
     <div role='status' style={{ fontSize: '12px', color: '#6b7280', textAlign: 'left', marginTop: '-10px' }}>
       {targets.map((target) => {
@@ -314,6 +412,33 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
             return rate ? [`${EXCHANGE_RATE_FORMATTER.format(1 / rate)} ${currency}/${target}`] : []
           }).join(' / ')}</div>
         </div>
+      )}
+    </div>
+  )
+}
+
+function FixerLogView() {
+  const entries = useSyncExternalStore(subscribeFixerLog, getFixerLog, getFixerLog)
+  const formatter = new Intl.DateTimeFormat('ro-RO', { dateStyle: 'short', timeStyle: 'medium' })
+  return (
+    <div className='fixer-log'>
+      <p className='fixer-log__note'>Last 10 requests, saved on this browser when storage is available.</p>
+      {entries.length === 0 ? (
+        <p>No Fixer requests recorded.</p>
+      ) : (
+        <ol className='fixer-log__list'>
+          {entries.map((entry) => (
+            <li className='fixer-log__entry' key={entry.id}>
+              <dl className='fixer-log__fields'>
+                <div><dt>Request time</dt><dd><time dateTime={new Date(entry.requestedAt).toISOString()}>{formatter.format(entry.requestedAt)}</time></dd></div>
+                <div><dt>Rate date</dt><dd><time dateTime={entry.date}>{entry.date}</time></dd></div>
+                <div><dt>Base</dt><dd>{entry.base}</dd></div>
+                <div><dt>Currencies</dt><dd>{entry.currencies.join(', ')}</dd></div>
+                <div><dt>Response</dt><dd>{typeof entry.status === 'number' ? `HTTP ${entry.status}` : entry.status === 'pending' ? 'Pending' : entry.status === 'unknown' ? 'Unknown (page reloaded)' : 'Network error'}{entry.providerErrorCode !== undefined && ` (Fixer ${entry.providerErrorCode})`}</dd></div>
+              </dl>
+            </li>
+          ))}
+        </ol>
       )}
     </div>
   )
@@ -504,6 +629,40 @@ function AccountsWidget({ isRemote, accountNames, currencies }: { isRemote: bool
     </div>
   )
 }
+function LatestCurrenciesWidget({ isRemote, file, generation }: { isRemote: boolean; file: File | null; generation: number }) {
+  const source = isRemote ? 'remote' : file
+  const [result, setResult] = useState<{ source: File | 'remote'; generation: number; rows: LatestCurrencyRow[]; error: string } | null>(null)
+  useEffect(() => {
+    if (!source) return
+    let cancelled = false
+    const request = source === 'remote' ? getLatestRemoteCurrencyRows() : getLatestLocalCurrencyRows(source)
+    request.then((rows) => {
+      if (!cancelled) setResult({ source, generation, rows, error: '' })
+    }).catch((error: unknown) => {
+      if (!cancelled) setResult({ source, generation, rows: [], error: toErrorMessage(error) })
+    })
+    return () => { cancelled = true }
+  }, [source, generation])
+  const current = result?.source === source && result.generation === generation ? result : null
+  return (
+    <div className='monthly-widget'>
+      <div className='monthly-widget__header'><div className='monthly-widget__title'><strong>Latest Currencies</strong></div></div>
+      {!source ? <p className='monthly-widget__note'>Connect to a database to see currency rates.</p>
+        : !current ? <p className='monthly-widget__note' role='status'>Loading currency rates...</p>
+          : current.error ? <p className='monthly-widget__note monthly-widget__note--error' role='alert'>{current.error}</p>
+            : current.rows.length === 0 ? <p className='monthly-widget__note'>No currency rates available.</p>
+              : <ul className='latest-currencies'>
+                {current.rows.map((row, index) => (
+                  <li className='latest-currencies__row' key={`${row.date}-${row.referenceCurrency}-${row.currency}-${index}`}>
+                    <time dateTime={row.date}>{row.date}</time>
+                    <span>1 {row.referenceCurrency} = {LATEST_RATE_FORMATTER.format(row.value)} {row.currency}</span>
+                  </li>
+                ))}
+              </ul>}
+    </div>
+  )
+}
+
 function App() {
   const [activeMenu, setActiveMenu] = useState<MenuItem>('dashboard')
   const [newNoteType, setNewNoteType] = useState('')
@@ -535,7 +694,7 @@ function App() {
   const [isRemoteSource, setIsRemoteSource] = useState(false)
   const [transactionsColumns, setTransactionsColumns] = useState<string[]>([])
   const [transactionsRows, setTransactionsRows] = useState<string[][]>([])
-  const [transactionsOrderedBy, setTransactionsOrderedBy] = useState('')
+  const [, setTransactionsOrderedBy] = useState('')
   const [availableTrTypes, setAvailableTrTypes] = useState<string[]>([])
   const [availableTrEvents, setAvailableTrEvents] = useState<string[]>([])
   const [availableAccounts, setAvailableAccounts] = useState<string[]>([])
@@ -558,6 +717,11 @@ function App() {
     : false
   const associatedCurrency = usesSettingCurrency ? selectedNewNoteSetting?.currency.trim().toUpperCase() ?? '' : ''
   const referenceCurrency = settingsMenuValues.referencecurrency.find((entry) => entry.boEnabled)?.currency.trim().toUpperCase() ?? ''
+  const fixerEntries = settingsMenuValues.fixerio_key.filter((entry) => entry.name.trim())
+  const enabledFixerEntries = fixerEntries.filter((entry) => entry.boEnabled)
+  const usableFixerEntries = enabledFixerEntries.length ? enabledFixerEntries : fixerEntries
+  const fixerKeys = [...new Set(usableFixerEntries.map((entry) => entry.name.trim()))]
+  const fixerKey = fixerKeys.length === 1 ? fixerKeys[0] : ''
   const newNoteCurrencyOptions = [...new Set([
     ...settingsMenuValues.currencies,
     ...settingsMenuValues.basecurrency,
@@ -573,6 +737,11 @@ function App() {
   const [settingsSearchInput, setSettingsSearchInput] = useState('')
   const [settingsSaveError, setSettingsSaveError] = useState('')
   const [isSettingsSaving, setIsSettingsSaving] = useState(false)
+  const [editingSetting, setEditingSetting] = useState<{ mode: 'edit' | 'copy'; id: number | null; originalType: SettingsSubmenuKey; originalSubType: string; currency: string; boEnabled: boolean } | null>(null)
+  const [pendingSettingDelete, setPendingSettingDelete] = useState<{ id: number; name: string } | null>(null)
+  const [settingsDeleteError, setSettingsDeleteError] = useState('')
+  const [settingsEditDraft, setSettingsEditDraft] = useState({ name: '', description: '', type: 'accounts' as SettingsSubmenuKey, subType: '' })
+  const [settingsEditError, setSettingsEditError] = useState('')
   const settingsSavingRef = useRef(false)
   const dbGenerationRef = useRef(0)
   const [dbGeneration, setDbGeneration] = useState(0)
@@ -603,7 +772,16 @@ function App() {
   } | null>(null)
   const [isTransactionsLoading, setIsTransactionsLoading] = useState(false)
   const [dbError, setDbError] = useState('')
-  const [dashboardIncludeAssetExpenses, setDashboardIncludeAssetExpenses] = useState(false)
+  // Settings -> Dashboard Preferences: an entry named like "Asset as expense" turns the option on.
+  // Explicit value in Description/subType (true/false, 1/0, da/nu) wins; otherwise boEnabled decides.
+  const dashboardIncludeAssetExpenses = settingsMenuValues['dashboard preferences'].some((entry) => {
+    const normalizedName = entry.name.toLowerCase().replace(/[^a-z]/g, '')
+    if (!/assets?asexpen[cs]es?/.test(normalizedName)) return false
+    const explicitValue = [entry.description, entry.subType]
+      .map((value) => value.trim().toLowerCase())
+      .find((value) => ['true', '1', 'yes', 'da', 'on', 'false', '0', 'no', 'nu', 'off'].includes(value))
+    return explicitValue !== undefined ? ['true', '1', 'yes', 'da', 'on'].includes(explicitValue) : entry.boEnabled
+  })
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
   const sqliteInputRef = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
@@ -624,6 +802,14 @@ function App() {
   }
 
   const effectiveNoteCurrency = newNoteCurrency || (!usesSettingCurrency ? referenceCurrency : '')
+  const transactionCurrencies = [...new Set([
+    effectiveNoteCurrency,
+    ...(['BUDGET', 'ASSET_ADJ'].includes(newNoteType) ? [] : [newNoteAccountCurrency]),
+    currencyLabel(settingsMenuValues.basecurrency, ''),
+    currencyLabel(settingsMenuValues.referencecurrency, ''),
+  ].filter(Boolean))].join(',')
+  const ratesReady = Boolean(newNoteDate && effectiveNoteCurrency && currencyLabel(settingsMenuValues.basecurrency, '') &&
+    currencyLabel(settingsMenuValues.referencecurrency, '') && (newNoteType === 'BUDGET' || newNoteAccountCurrency))
   useEffect(() => {
     let cancelled = false
     const generation = dbGenerationRef.current
@@ -648,6 +834,10 @@ function App() {
       setConversionLoading(false)
       if (activeMenu !== 'new-note' || !newNoteType || ['BUDGET', 'ASSET_ADJ'].includes(newNoteType)) return
       if (editVersion !== accountValueEditRef.current) return
+      if (!ratesReady) {
+        setNewNoteAccountValue(newNoteValue === '0' ? '0' : '')
+        return
+      }
       if (!effectiveNoteCurrency || !newNoteAccountCurrency) {
         setNewNoteAccountValue(newNoteValue === '0' ? '0' : '')
         return
@@ -665,10 +855,14 @@ function App() {
         setNewNoteAccountValue('')
         return
       }
+      if (amount === 0) {
+        setNewNoteAccountValue('0')
+        return
+      }
       setNewNoteAccountValue('')
       setConversionLoading(true)
       try {
-        const conversion = await currencyMultiplier(cache, source, generation, effectiveNoteCurrency, newNoteAccountCurrency)
+        const conversion = await currencyMultiplier(cache, source, generation, effectiveNoteCurrency, newNoteAccountCurrency, newNoteDate, fixerKey, transactionCurrencies)
         const converted = amount * conversion.multiplier
         if (!Number.isFinite(converted)) throw new Error('Valoarea convertita este invalida.')
         if (isCurrent() && editVersion === accountValueEditRef.current) {
@@ -681,7 +875,7 @@ function App() {
       }
     })
     return () => { cancelled = true }
-  }, [activeMenu, newNoteType, newNoteSetting, newNoteAccount, newNoteValue, effectiveNoteCurrency, newNoteAccountCurrency, isRemoteSource, selectedDbFile, conversionRetry, dbGeneration, editingTransactionId])
+  }, [activeMenu, newNoteType, newNoteSetting, newNoteAccount, newNoteValue, effectiveNoteCurrency, newNoteAccountCurrency, newNoteDate, fixerKey, transactionCurrencies, ratesReady, isRemoteSource, selectedDbFile, conversionRetry, dbGeneration, editingTransactionId])
 
   const openTransactionNote = (raw: string[], mode: 'edit' | 'copy') => {
     const get = (name: string) => {
@@ -786,7 +980,7 @@ function App() {
     setNoteMessage(null)
     try {
       const convert = async (amount: number, currency: string, target: string) =>
-        amount * (await currencyMultiplier(cache, 'remote', generation, currency, target)).multiplier
+        amount * (await currencyMultiplier(cache, 'remote', generation, currency, target, newNoteDate, fixerKey, transactionCurrencies)).multiplier
       const [dest, source] = await Promise.all([
         Promise.all([convert(Math.abs(value1), effectiveNoteCurrency, baseCode), convert(Math.abs(value1), effectiveNoteCurrency, refCode)]),
         Promise.all([convert(Math.abs(value2), currency2, baseCode), convert(Math.abs(value2), currency2, refCode)]),
@@ -970,6 +1164,10 @@ function App() {
   const resetDbState = () => {
     dbGenerationRef.current += 1
     setDbGeneration(dbGenerationRef.current)
+    setEditingSetting(null)
+    setPendingSettingDelete(null)
+    setSettingsDeleteError('')
+    setSettingsEditError('')
     setSettingsSaveError('')
     setDbError('')
     setDbTables([])
@@ -1754,6 +1952,158 @@ function App() {
     }
   }
 
+  const openSettingsEdit = (entry: SettingsMenuEntry, currentType: SettingsSubmenuKey, mode: 'edit' | 'copy' = 'edit') => {
+    setSettingsEditError('')
+    const matches = Object.values(settingsMenuValues).flat().filter((item) => item.id === entry.id)
+    if (!isRemoteSource || (mode === 'edit' && (entry.id === undefined || matches.length !== 1))) {
+      setSettingsSaveError('Edit este disponibil doar pentru setari remote cu ID unic valid.')
+      return
+    }
+    setSettingsEditDraft({ name: entry.name, description: entry.description, type: currentType, subType: entry.subType })
+    setEditingSetting({ mode, id: mode === 'edit' ? entry.id! : null, originalType: currentType, originalSubType: entry.subType, currency: entry.currency, boEnabled: entry.boEnabled })
+  }
+
+  const openSettingDelete = (entry: SettingsMenuEntry) => {
+    const matches = Object.values(settingsMenuValues).flat().filter((item) => item.id === entry.id)
+    if (!isRemoteSource || entry.id === undefined || !Number.isSafeInteger(entry.id) || matches.length !== 1) {
+      setSettingsSaveError('Delete este disponibil doar pentru setari remote cu ID unic valid.')
+      return
+    }
+    setSettingsDeleteError('')
+    setPendingSettingDelete({ id: entry.id, name: entry.name })
+  }
+
+  const confirmSettingDelete = async () => {
+    if (!pendingSettingDelete || settingsSavingRef.current || isDbLoading) return
+    const target = pendingSettingDelete
+    const generation = dbGenerationRef.current
+    settingsSavingRef.current = true
+    setIsSettingsSaving(true)
+    setSettingsDeleteError('')
+    try {
+      await deleteSetting(target.id)
+      if (generation !== dbGenerationRef.current) return
+      setPendingSettingDelete(null)
+      setSettingsMenuValues((previousValues) => {
+        const nextValues = { ...previousValues }
+        for (const settingType of Object.keys(nextValues) as SettingsSubmenuKey[]) {
+          nextValues[settingType] = nextValues[settingType].filter((entry) => entry.id !== target.id)
+        }
+        return nextValues
+      })
+      try {
+        const refreshedSettings = await reloadRemoteSettings()
+        if (generation === dbGenerationRef.current) setSettingsMenuValues(refreshedSettings)
+      } catch (error) {
+        if (generation === dbGenerationRef.current) {
+          setSettingsSaveError(`Setarea a fost stearsa, dar lista nu s-a putut reincarca: ${toErrorMessage(error)}`)
+        }
+      }
+    } catch (error) {
+      if (generation === dbGenerationRef.current) setSettingsDeleteError(toErrorMessage(error))
+    } finally {
+      settingsSavingRef.current = false
+      setIsSettingsSaving(false)
+    }
+  }
+
+  const saveSettingsEdit = async () => {
+    if (!editingSetting || settingsSavingRef.current || isDbLoading) return
+    const name = settingsEditDraft.name.trim()
+    if (!name) {
+      setSettingsEditError('Name nu poate fi gol.')
+      return
+    }
+    const idMatches = editingSetting.mode === 'edit'
+      ? Object.values(settingsMenuValues).flat().filter((entry) => entry.id === editingSetting.id)
+      : []
+    if (editingSetting.mode === 'edit' && idMatches.length !== 1) {
+      setSettingsEditError('Setarea nu mai are un ID unic valid; reincarca setarile.')
+      return
+    }
+    const subTypeOptions = SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type]
+    const subType = settingsEditDraft.subType.trim()
+    const originalSubType = editingSetting.mode === 'edit' ? idMatches[0].subType : editingSetting.originalSubType
+    const preservingLegacySubType = settingsEditDraft.type === editingSetting.originalType && subType === originalSubType
+    if (subTypeOptions && !subTypeOptions.includes(subType) && !preservingLegacySubType) {
+      setSettingsEditError('Alege un subType valid pentru categoria selectata.')
+      return
+    }
+
+    const generation = dbGenerationRef.current
+    settingsSavingRef.current = true
+    setIsSettingsSaving(true)
+    setSettingsEditError('')
+    try {
+      const typeValues: Record<SettingsSubmenuKey, string> = {
+        accounts: 'accounts',
+        partner_accounts: 'partner_accounts',
+        categories: 'categories',
+        events: 'events',
+        incomes: 'incomes',
+        currencies: 'currencies',
+        basecurrency: 'baseCurrency',
+        referencecurrency: 'referenceCurrency',
+        fix: 'fix',
+        'dashboard preferences': 'Dashboard Preferences',
+        'advisor preferences': 'Advisor Preferences',
+        fixerio_key: 'FixerIO_Key',
+      }
+      const typeValue = typeValues[settingsEditDraft.type]
+      const editableFields = {
+        Name: name,
+        Description: settingsEditDraft.description.trim(),
+        Type: typeValue,
+        subType,
+      }
+      if (editingSetting.mode === 'edit') {
+        await updateSettingDetails(editingSetting.id!, editableFields)
+      } else {
+        await addSetting({
+          ...editableFields,
+          Currency: editingSetting.currency,
+          boEnabled: editingSetting.boEnabled ? '1' : '0',
+        })
+        if (generation === dbGenerationRef.current) {
+          setSelectedSettingsSubmenu(settingsEditDraft.type)
+          setSettingsSearchInput('')
+          setEditingSetting(null)
+          try {
+            setSettingsMenuValues(await reloadRemoteSettings())
+          } catch (error) {
+            setSettingsSaveError(`Setarea a fost creata, dar lista nu s-a putut reincarca: ${toErrorMessage(error)}`)
+          }
+        }
+        return
+      }
+      if (generation === dbGenerationRef.current) {
+        const updatedEntry = {
+          ...idMatches[0],
+          name,
+          description: settingsEditDraft.description.trim(),
+          subType,
+        }
+        setSettingsMenuValues((previousValues) => {
+          const nextValues = { ...previousValues }
+          for (const settingType of Object.keys(nextValues) as SettingsSubmenuKey[]) {
+            nextValues[settingType] = nextValues[settingType].filter((entry) => entry.id !== editingSetting.id)
+          }
+          nextValues[settingsEditDraft.type] = [...nextValues[settingsEditDraft.type], updatedEntry]
+            .sort((left, right) => left.name.localeCompare(right.name))
+          return nextValues
+        })
+        setSelectedSettingsSubmenu(settingsEditDraft.type)
+        setSettingsSearchInput('')
+        setEditingSetting(null)
+      }
+    } catch (error) {
+      if (generation === dbGenerationRef.current) setSettingsEditError(toErrorMessage(error))
+    } finally {
+      settingsSavingRef.current = false
+      setIsSettingsSaving(false)
+    }
+  }
+
   const handleToggleSettingEnabled = async (submenuKey: SettingsSubmenuKey, targetEntry: SettingsMenuEntry) => {
     if (settingsSavingRef.current || isDbLoading) return
     setSettingsSaveError('')
@@ -1799,7 +2149,7 @@ function App() {
   return (
     <div className='finance-app' style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <h1 className='finance-title' style={{ margin: 0 }}>Finance PWA</h1>
+        <h1 className='finance-title' style={{ margin: 0 }}>{MENU_TITLES[activeMenu]}</h1>
 
         <div ref={menuContainerRef} style={{ position: 'relative' }}>
           <button
@@ -1885,7 +2235,7 @@ function App() {
                   cursor: 'pointer',
                 }}
               >
-                Tranzactii
+                {MENU_TITLES.tranzactii}
               </button>
 
               <button
@@ -1902,7 +2252,24 @@ function App() {
                   cursor: 'pointer',
                 }}
               >
-                Setari
+                {MENU_TITLES.setari}
+              </button>
+
+              <button
+                onClick={() => {
+                  setActiveMenu('fixer-log')
+                  setIsCommandsOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: activeMenu === 'fixer-log' ? '#e8f0ff' : 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {MENU_TITLES['fixer-log']}
               </button>
 
               <button
@@ -1919,7 +2286,7 @@ function App() {
                   cursor: 'pointer',
                 }}
               >
-                Comenzi
+                {MENU_TITLES.comenzi}
               </button>
 
             </div>
@@ -1927,9 +2294,6 @@ function App() {
         </div>
       </div>
 
-      <p className='finance-subtitle' style={{ color: '#666', marginTop: '12px' }}>
-        Apasa pe meniul cu trei puncte pentru comenzi.
-      </p>
 
       <section
         className='finance-panel'
@@ -1940,6 +2304,7 @@ function App() {
           minHeight: '120px',
         }}
       >
+        {activeMenu === 'fixer-log' && <FixerLogView />}
         {activeMenu === 'new-note' && (
           <div style={{ display: 'grid', gap: '16px', maxWidth: '480px' }}>
             <h2 style={{ margin: 0 }}>{editingTransactionId !== null ? 'Update note' : 'New Note'}</h2>
@@ -2039,6 +2404,10 @@ function App() {
                 </div>
                 <CurrencyConversionPreview
                   amount={newNoteValue}
+                  day={newNoteDate}
+                  fixerKey={fixerKey}
+                  transactionCurrencies={transactionCurrencies}
+                  ready={ratesReady}
                   currency={effectiveNoteCurrency}
                   base={currencyLabel(settingsMenuValues.basecurrency, '')}
                   reference={currencyLabel(settingsMenuValues.referencecurrency, '')}
@@ -2119,6 +2488,10 @@ function App() {
                     </div>
                     <CurrencyConversionPreview
                       amount={newNoteAccountValue}
+                      day={newNoteDate}
+                      fixerKey={fixerKey}
+                      transactionCurrencies={transactionCurrencies}
+                      ready={ratesReady}
                       currency={newNoteAccountCurrency}
                       showRates
                       base={currencyLabel(settingsMenuValues.basecurrency, '')}
@@ -2209,10 +2582,6 @@ function App() {
         )}
         {activeMenu === 'dashboard' && (
           <div style={{ display: 'grid', gap: '24px' }}>
-            <label className='dashboard-filter'>
-              <input type='checkbox' checked={dashboardIncludeAssetExpenses} onChange={(event) => setDashboardIncludeAssetExpenses(event.target.checked)} />
-              <span>Include Asset Expenses</span>
-            </label>
             <PeriodTotalsWidget title='Monthly' unit='month' isRemote={isRemoteSource} includeAssetExpenses={dashboardIncludeAssetExpenses} currencies={currencies} />
             <PeriodTotalsWidget title='Yearly' unit='year' isRemote={isRemoteSource} includeAssetExpenses={dashboardIncludeAssetExpenses} currencies={currencies} />
             <AccountsWidget
@@ -2220,6 +2589,7 @@ function App() {
               accountNames={settingsMenuValues.accounts.filter((entry) => entry.boEnabled && entry.name).map((entry) => entry.name)}
               currencies={currencies}
             />
+            <LatestCurrenciesWidget isRemote={isRemoteSource} file={selectedDbFile} generation={dbGeneration} />
           </div>
         )}
         {activeMenu === 'comenzi' && (
@@ -2315,7 +2685,6 @@ function App() {
         )}
         {activeMenu === 'tranzactii' && (
           <div style={{ display: 'grid', gap: '12px' }}>
-            <p style={{ margin: 0 }}>Comanda: ultimele 10 tranzactii (ordonate desc dupa ultima adaugare).</p>
 
             {!dbFileName && (
               <p style={{ margin: 0, color: '#666' }}>
@@ -2323,11 +2692,6 @@ function App() {
               </p>
             )}
 
-            {dbFileName && (
-              <p style={{ margin: 0, color: '#666' }}>
-                Baza curenta: <strong>{dbFileName}</strong>
-              </p>
-            )}
 
             {dbFileName && !hasTransactionsTable && (
               <p style={{ margin: 0, color: '#b00020' }}>
@@ -2335,11 +2699,6 @@ function App() {
               </p>
             )}
 
-            {dbFileName && hasTransactionsTable && transactionsOrderedBy && (
-              <p style={{ margin: 0, color: '#444' }}>
-                Ordonare folosita: <strong>{transactionsOrderedBy}</strong> {sortDirection}
-              </p>
-            )}
 
             {dbFileName && hasTransactionsTable && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
@@ -2845,9 +3204,12 @@ function App() {
                         ))}
                         {isRemoteSource && (
                           <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
-                            <button type='button' onClick={() => openTransactionNote(row.raw, 'edit')}>Edit</button>{' '}
-                            <button type='button' onClick={() => openTransactionNote(row.raw, 'copy')}>Copy</button>{' '}
-                            <button type='button' onClick={() => void removeTransaction(row.id)}>Delete</button>
+                            <DesktopActionsMenu
+                              label='Actiuni tranzactie'
+                              onEdit={() => openTransactionNote(row.raw, 'edit')}
+                              onCopy={() => openTransactionNote(row.raw, 'copy')}
+                              onDelete={() => void removeTransaction(row.id)}
+                            />
                           </td>
                         )}
                       </tr>
@@ -2994,10 +3356,19 @@ function App() {
                           >
                             <summary aria-label={`Actiuni pentru ${value.name}`}>⋮</summary>
                             <div className='finance-mobile-actions__menu'>
-                              <button type='button' disabled>Edit</button>
-                              <button type='button' disabled>Copy</button>
-                              <button type='button' disabled>Delete</button>
-                              <div className='settings-mobile-actions__notice'>Indisponibil momentan</div>
+                              <button type='button' disabled={!isRemoteSource || value.id === undefined} onClick={(event) => {
+                                event.currentTarget.closest('details')?.removeAttribute('open')
+                                openSettingsEdit(value, selectedSettingsSubmenu)
+                              }}>Edit</button>
+                              <button type='button' disabled={!isRemoteSource} onClick={(event) => {
+                                event.currentTarget.closest('details')?.removeAttribute('open')
+                                openSettingsEdit(value, selectedSettingsSubmenu, 'copy')
+                              }}>Copy</button>
+                              <button type='button' disabled={!isRemoteSource || value.id === undefined} onClick={(event) => {
+                                event.currentTarget.closest('details')?.removeAttribute('open')
+                                openSettingDelete(value)
+                              }}>Delete</button>
+                              <div className='settings-mobile-actions__notice'>Copy nu este disponibil</div>
                             </div>
                           </details>
                         </div>
@@ -3022,6 +3393,7 @@ function App() {
                               {columnName}
                             </th>
                           ))}
+                          <th aria-label='Actiuni' />
                         </tr>
                       </thead>
                       <tbody>
@@ -3090,6 +3462,14 @@ function App() {
                                 </span>
                               </button>
                             </td>
+                            <td style={{ borderBottom: '1px solid #f0f0f0', padding: '8px' }}>
+                              <DesktopActionsMenu
+                                label={`Actiuni pentru ${value.name}`}
+                                onEdit={isRemoteSource && value.id !== undefined ? () => openSettingsEdit(value, selectedSettingsSubmenu) : undefined}
+                                onCopy={isRemoteSource ? () => openSettingsEdit(value, selectedSettingsSubmenu, 'copy') : undefined}
+                                onDelete={isRemoteSource && value.id !== undefined ? () => openSettingDelete(value) : undefined}
+                              />
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -3097,6 +3477,63 @@ function App() {
                   </div>
                 </>
               )}
+            </div>
+          </div>
+        )}
+        {editingSetting && (
+          <div className='settings-edit-overlay' role='presentation' onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !isSettingsSaving) setEditingSetting(null)
+          }}>
+            <form className='settings-edit-dialog' role='dialog' aria-modal='true' aria-labelledby='settings-edit-title' onSubmit={(event) => { event.preventDefault(); void saveSettingsEdit() }}>
+              <h2 id='settings-edit-title'>{editingSetting.mode === 'copy' ? 'New Setting' : 'Edit Setting'}</h2>
+              {settingsEditError && <p role='alert' className='settings-edit-error'>{settingsEditError}</p>}
+              <label>
+                <span>Name</span>
+                <input autoFocus value={settingsEditDraft.name} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, name: event.target.value }))} />
+              </label>
+              <label>
+                <span>Description</span>
+                <textarea rows={3} value={settingsEditDraft.description} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, description: event.target.value }))} />
+              </label>
+              <label>
+                <span>Type</span>
+                <select value={settingsEditDraft.type} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, type: event.target.value as SettingsSubmenuKey, subType: '' }))}>
+                  {SETTINGS_SUBMENUS.map((submenu) => <option key={submenu.key} value={submenu.key}>{submenu.label}</option>)}
+                </select>
+              </label>
+              <label>
+                <span>subType</span>
+                {SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type] ? (
+                  <select value={settingsEditDraft.subType} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, subType: event.target.value }))}>
+                    <option value=''>Select subtype...</option>
+                    {settingsEditDraft.subType && !SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type]?.includes(settingsEditDraft.subType) && <option value={settingsEditDraft.subType}>{settingsEditDraft.subType}</option>}
+                    {SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type]?.map((subType) => <option key={subType} value={subType}>{subType}</option>)}
+                  </select>
+                ) : (
+                  <input value={settingsEditDraft.subType} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, subType: event.target.value }))} />
+                )}
+              </label>
+              <div className='settings-edit-actions'>
+                <button type='submit' disabled={isSettingsSaving}>{isSettingsSaving ? (editingSetting.mode === 'copy' ? 'Creating...' : 'Saving...') : editingSetting.mode === 'copy' ? 'Create' : 'Save'}</button>
+                <button type='button' onClick={() => setEditingSetting(null)} disabled={isSettingsSaving}>Cancel</button>
+              </div>
+            </form>
+          </div>
+        )}
+        {pendingSettingDelete && (
+          <div className='settings-edit-overlay' role='presentation' onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !isSettingsSaving) setPendingSettingDelete(null)
+          }}>
+            <div className='settings-edit-dialog' role='dialog' aria-modal='true' aria-labelledby='settings-delete-title'>
+              <h2 id='settings-delete-title'>Confirm Delete</h2>
+              <p>Delete setting “{pendingSettingDelete.name}”? This action cannot be undone.</p>
+              {settingsDeleteError && <p role='alert' className='settings-edit-error'>{settingsDeleteError}</p>}
+              <div className='settings-delete-actions'>
+                <button type='button' onClick={() => setPendingSettingDelete(null)} disabled={isSettingsSaving}>Cancel</button>
+                <button type='button' className='settings-delete-confirm' onClick={() => void confirmSettingDelete()} disabled={isSettingsSaving}>
+                  {isSettingsSaving ? 'Deleting...' : 'Delete'}
+                </button>
+              </div>
             </div>
           </div>
         )}

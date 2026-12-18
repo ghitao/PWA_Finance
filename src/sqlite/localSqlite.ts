@@ -1,5 +1,7 @@
 import initSqlJs, { type QueryExecResult, type SqlJsStatic } from 'sql.js'
 import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url'
+import { currencyDateMatches, currencyDateTimestamp } from './currencyDate'
+import { selectLatestCurrencyRows, type LatestCurrencyRow } from './currencyRows'
 
 export type LocalSqliteInfo = {
   sqliteVersion: string
@@ -29,6 +31,9 @@ export type SettingsMenuValues = {
   basecurrency: SettingsMenuEntry[]
   referencecurrency: SettingsMenuEntry[]
   fix: SettingsMenuEntry[]
+  'dashboard preferences': SettingsMenuEntry[]
+  'advisor preferences': SettingsMenuEntry[]
+  fixerio_key: SettingsMenuEntry[]
 }
 
 export type TransactionsPreview = {
@@ -108,8 +113,23 @@ function quoteSqlString(value: string): string {
   return `'${value.replaceAll("'", "''")}'`
 }
 
-/** Returns the most recent rate for a currency from the currently loaded local database. */
-export async function getLatestLocalCurrencyRate(file: File, currency: string): Promise<CurrencyRate> {
+/** Read the latest currency rows from a local SQLite file without changing it. */
+export async function getLatestLocalCurrencyRows(file: File): Promise<LatestCurrencyRow[]> {
+  const SQL = await getSqlJs()
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  if (!hasSqliteHeader(bytes)) throw new Error('Fisierul selectat nu are antet SQLite valid.')
+  const db = new SQL.Database(bytes)
+  try {
+    const rows = db.exec('SELECT "Date", "refCurrency", "Currency", "Value" FROM "currencies";')[0]?.values ?? []
+    return selectLatestCurrencyRows(rows.map(([date, referenceCurrency, currency, value]) => ({ date, referenceCurrency, currency, value })))
+  } finally {
+    db.close()
+  }
+}
+
+/** Local files are read-only; a missing historical rate cannot be persisted to them. */
+export async function getLocalCurrencyRate(file: File, currency: string, day: string): Promise<CurrencyRate> {
+  currencyDateTimestamp(day)
   const SQL = await getSqlJs()
   const bytes = new Uint8Array(await file.arrayBuffer())
   if (!hasSqliteHeader(bytes)) {
@@ -118,15 +138,16 @@ export async function getLatestLocalCurrencyRate(file: File, currency: string): 
 
   const db = new SQL.Database(bytes)
   try {
-    const row = db.exec(
-      `SELECT "Value", "refCurrency", "Date" FROM "currencies" WHERE UPPER(TRIM("Currency")) = ${quoteSqlString(currency.toUpperCase())} ORDER BY CAST("Date" AS REAL) DESC LIMIT 1;`,
-    )[0]?.values[0]
+    const rows = db.exec(
+      `SELECT "Value", "refCurrency", "Date" FROM "currencies" WHERE UPPER(TRIM("Currency")) = ${quoteSqlString(currency.toUpperCase())} AND UPPER(TRIM("refCurrency")) = 'EUR' ORDER BY CAST("Date" AS REAL) DESC;`,
+    )[0]?.values ?? []
+    const row = rows.find((item) => currencyDateMatches(item[2], day))
     const value = Number(String(row?.[0] ?? '').replace(',', '.'))
     const referenceCurrency = String(row?.[1] ?? '').trim().toUpperCase()
-    if (!row || row[2] == null || String(row[2]).trim() === '' || !Number.isFinite(Number(row[2])) || !Number.isFinite(value) || value <= 0 || !referenceCurrency) {
-      throw new Error(`Curs valutar lipsa sau invalid pentru ${currency}.`)
+    if (!row || !Number.isFinite(value) || value <= 0 || referenceCurrency !== 'EUR') {
+      throw new Error(`Cursul EUR/${currency} pentru ${day} lipseste sau este invalid in baza locala, care este doar pentru citire.`)
     }
-    return { value, referenceCurrency, date: Number(row[2]) }
+    return { value, referenceCurrency, date: currencyDateTimestamp(day) }
   } finally {
     db.close()
   }
@@ -287,6 +308,9 @@ function loadSettingsMenuValues(db: InstanceType<SqlJsStatic['Database']>): Sett
     basecurrency: loadSettingsRowsByType(db, 'basecurrency'),
     referencecurrency: loadSettingsRowsByType(db, 'referencecurrency'),
     fix: loadSettingsRowsByType(db, 'fix'),
+    'dashboard preferences': loadSettingsRowsByType(db, 'dashboard preferences'),
+    'advisor preferences': loadSettingsRowsByType(db, 'advisor preferences'),
+    fixerio_key: loadSettingsRowsByType(db, 'fixerio_key'),
   }
 }
 
