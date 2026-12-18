@@ -618,6 +618,7 @@ export async function deleteTransaction(id: number): Promise<void> {
 async function writeTransaction(body: Record<string, unknown>, failMessage: string): Promise<void> {
   // An ambiguous write response may still mean the server changed data.
   clearDashboardCache()
+  cache.transactionsByRequest.clear()
   try {
     const response = await fetch(DB_API_URL, {
       method: 'POST',
@@ -641,6 +642,7 @@ async function writeTransaction(body: Record<string, unknown>, failMessage: stri
     // Cached transaction pages are now stale.
     cache.transactionsByRequest.clear()
   } finally {
+    cache.transactionsByRequest.clear()
     clearDashboardCache()
   }
 }
@@ -834,7 +836,9 @@ function loadRemoteTransactions(request: GetItemsRequest): Promise<ItemsPage> {
   const pending = getItemsPage(normalizedRequest)
   cache.transactionsByRequest.set(key, pending)
   // Don't keep failed requests in cache, so a retry hits the server again.
-  pending.catch(() => cache.transactionsByRequest.delete(key))
+  pending.catch(() => {
+    if (cache.transactionsByRequest.get(key) === pending) cache.transactionsByRequest.delete(key)
+  })
   return pending
 }
 

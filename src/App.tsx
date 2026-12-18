@@ -1,5 +1,6 @@
-import { type ChangeEvent, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { type ChangeEvent, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
+import { parseAmount } from './amount'
 import { getLatestLocalCurrencyRows, getLocalCurrencyRate, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
 import { currencyDateTimestamp } from './sqlite/currencyDate'
 import type { LatestCurrencyRow } from './sqlite/currencyRows'
@@ -368,11 +369,12 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
     rates: Record<string, CurrencyConversion | null>
   } | null>(null)
   const targets = [...new Set([base, reference].filter((code) => code && code !== currency))]
+  const parsedAmount = parseAmount(amount)
 
   useEffect(() => {
     let cancelled = false
     const targets = [...new Set([base, reference].filter((code) => code && code !== currency))]
-    if (!ready || !currency || !day || !amount.trim() || !Number.isFinite(Number(amount)) || Number(amount) === 0 || targets.length === 0) return
+    if (!ready || !currency || !day || parsedAmount === null || parsedAmount === 0 || targets.length === 0) return
     void Promise.all(targets.map(async (target) => {
       try {
         const conversion = await currencyMultiplier(cache.current, source, generation, currency, target, day, fixerKey, transactionCurrencies)
@@ -386,9 +388,9 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
       }
     })
     return () => { cancelled = true }
-  }, [currency, base, reference, source, cache, generation, generationRef, day, fixerKey, transactionCurrencies, ready, amount, retry])
+  }, [currency, base, reference, source, cache, generation, generationRef, day, fixerKey, transactionCurrencies, ready, parsedAmount, retry])
 
-  if (!ready || !currency || !day || !amount.trim() || !Number.isFinite(Number(amount)) || Number(amount) === 0 || targets.length === 0) return null
+  if (!ready || !currency || !day || parsedAmount === null || parsedAmount === 0 || targets.length === 0) return null
   const current = result?.currency === currency && result.base === base && result.reference === reference &&
     result.source === source && result.generation === generation && result.day === day ? result : null
   const hasError = current && targets.some((target) => current.rates[target] === null)
@@ -400,7 +402,7 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
     <div role='status' style={{ fontSize: '12px', color: '#6b7280', textAlign: 'left', marginTop: '-10px' }}>
       {targets.map((target) => {
         const rate = current?.rates[target]?.multiplier
-        const converted = rate == null ? null : Number(amount) * rate
+        const converted = rate == null ? null : parsedAmount * rate
         return `${converted !== null && Number.isFinite(converted) ? VALUE_SUM_FORMATTER.format(converted) : '–'} ${target}`
       }).join(' / ')}
       {hasError && <> <button type='button' onClick={() => setRetry((value) => value + 1)} style={{ fontSize: 'inherit', padding: '2px 6px' }}>Reincearca</button></>}
@@ -771,6 +773,9 @@ function App() {
     sumRefScope: 'all' | 'page'
   } | null>(null)
   const [isTransactionsLoading, setIsTransactionsLoading] = useState(false)
+  const [transactionsRefresh, setTransactionsRefresh] = useState<{ id: number; firstPage: boolean } | null>(null)
+  const transactionsRefreshId = useRef(0)
+  const transactionsPageRequestId = useRef(0)
   const [dbError, setDbError] = useState('')
   // Settings -> Dashboard Preferences: an entry named like "Asset as expense" turns the option on.
   // Explicit value in Description/subType (true/false, 1/0, da/nu) wins; otherwise boEnabled decides.
@@ -846,13 +851,13 @@ function App() {
         setNewNoteAccountValue('')
         return
       }
-      if (effectiveNoteCurrency === newNoteAccountCurrency) {
-        setNewNoteAccountValue(newNoteValue)
+      const amount = parseAmount(newNoteValue)
+      if (amount === null) {
+        setNewNoteAccountValue('')
         return
       }
-      const amount = Number(newNoteValue)
-      if (!Number.isFinite(amount)) {
-        setNewNoteAccountValue('')
+      if (effectiveNoteCurrency === newNoteAccountCurrency) {
+        setNewNoteAccountValue(newNoteValue)
         return
       }
       if (amount === 0) {
@@ -944,7 +949,6 @@ function App() {
     if (editingTransactionId !== null) {
       setEditingTransactionId(null)
       setActiveMenu('tranzactii')
-      void handleTransactionsPageChange(transactionsOffset)
     }
   }
 
@@ -958,15 +962,16 @@ function App() {
     if (!newNoteSetting) return fail('Alege valoarea din prima lista.')
     if (!newNoteDate) return fail('Alege data.')
     const isBudget = noteType.value === 'BUDGET'
-    const value1 = Number(newNoteValue)
-    if (!newNoteValue.trim() || !Number.isFinite(value1) || value1 === 0) return fail('Introdu o valoare diferita de 0.')
+    const value1 = parseAmount(newNoteValue)
+    if (value1 === null || value1 === 0) return fail('Introdu o valoare valida, diferita de 0.')
     if (!effectiveNoteCurrency) return fail('Alege moneda.')
-    const value2 = isBudget ? value1 : Number(newNoteAccountValue)
+    const value2 = isBudget ? value1 : parseAmount(newNoteAccountValue)
     if (!isBudget) {
       if (!newNoteAccount) return fail('Alege contul (My account).')
-      if (!newNoteAccountValue.trim() || !Number.isFinite(value2) || value2 === 0) return fail('Introdu valoarea pentru contul meu.')
+      if (value2 === null || value2 === 0) return fail('Introdu o valoare valida pentru contul meu.')
       if (!newNoteAccountCurrency) return fail('Alege moneda contului.')
     }
+    if (value2 === null) return fail('Introdu o valoare valida pentru contul meu.')
     const currency2 = isBudget ? effectiveNoteCurrency : newNoteAccountCurrency
     const baseCode = currencyLabel(settingsMenuValues.basecurrency, '')
     const refCode = currencyLabel(settingsMenuValues.referencecurrency, '')
@@ -1013,6 +1018,9 @@ function App() {
         trCurrency: currency2,
       }
       if (isBudget) fields.boBudgetFlag = '1'
+      // Refresh even after an uncertain API response: the write may have succeeded remotely.
+      const refreshId = ++transactionsRefreshId.current
+      setTransactionsRefresh((previous) => ({ id: refreshId, firstPage: editingTransactionId === null || !!previous?.firstPage }))
       if (editingTransactionId !== null) {
         await updateTransaction(editingTransactionId, fields)
         setNoteMessage({ kind: 'ok', text: 'Nota a fost actualizata.' })
@@ -1028,18 +1036,18 @@ function App() {
   }
 
   // Single entry point: queries either the remote db-api or the locally opened SQLite file.
-  const inspectCurrentDb = (options: InspectLocalSqliteOptions) => {
+  const inspectCurrentDb = (options: InspectLocalSqliteOptions, isCurrent: () => boolean = () => true) => {
     if (isRemoteSource) {
       const generation = dbGenerationRef.current
       return inspectRemoteDb(options).then((dbInfo) => {
-        if (generation === dbGenerationRef.current) {
+        if (generation === dbGenerationRef.current && isCurrent()) {
           setSettingsMenuValues((previous) => ({
             ...previous,
             basecurrency: dbInfo.settingsMenu.basecurrency,
             referencecurrency: dbInfo.settingsMenu.referencecurrency,
           }))
+          applyRemotePageMeta(dbInfo)
         }
-        applyRemotePageMeta(dbInfo)
         return dbInfo
       })
     }
@@ -1163,6 +1171,9 @@ function App() {
 
   const resetDbState = () => {
     dbGenerationRef.current += 1
+    transactionsPageRequestId.current += 1
+    setTransactionsRefresh(null)
+    setIsTransactionsLoading(false)
     setDbGeneration(dbGenerationRef.current)
     setEditingSetting(null)
     setPendingSettingDelete(null)
@@ -1396,16 +1407,19 @@ function App() {
     }
   }
 
-  const handleTransactionsPageChange = async (nextOffset: number) => {
+  const handleTransactionsPageChange = async (nextOffset: number, isCurrent: () => boolean = () => true, fallbackOnEmpty = false): Promise<boolean> => {
     if (!hasDbSource || !hasTransactionsTable) {
-      return
+      return false
     }
 
+    const generation = dbGenerationRef.current
+    const requestId = ++transactionsPageRequestId.current
+    const canApply = () => generation === dbGenerationRef.current && requestId === transactionsPageRequestId.current && isCurrent()
     setIsTransactionsLoading(true)
     setDbError('')
 
     try {
-      const dbInfo = await inspectCurrentDb({
+      const options: InspectLocalSqliteOptions = {
         transactionsOffset: nextOffset,
         transactionsLimit: transactionsPageSize,
         transactionsTypeFilter: activeTrTypeFilter,
@@ -1417,7 +1431,13 @@ function App() {
         transactionsToDate: activeToDateFilter,
         transactionsSortColumn: sortColumn,
         transactionsSortDirection: sortDirection,
-      })
+      }
+      let dbInfo = await inspectCurrentDb(options, canApply)
+      if (!canApply()) return false
+      if (fallbackOnEmpty && nextOffset > 0 && dbInfo.latestTransactions?.rows.length === 0) {
+        dbInfo = await inspectCurrentDb({ ...options, transactionsOffset: 0 }, canApply)
+        if (!canApply()) return false
+      }
 
       setDbTables(dbInfo.tableNames)
       setTransactionsColumns(dbInfo.latestTransactions?.columns ?? [])
@@ -1431,12 +1451,25 @@ function App() {
       setTransactionsTotalRows(dbInfo.latestTransactions?.totalRows ?? 0)
       setSumTrValueBase(dbInfo.latestTransactions?.sumTrValueBase ?? 0)
       setSumTrValueRef(dbInfo.latestTransactions?.sumTrValueRef ?? 0)
+      return true
     } catch {
-      setDbError('Nu s-a putut incarca pagina de tranzactii.')
+      if (canApply()) setDbError('Nu s-a putut incarca pagina de tranzactii.')
+      return false
     } finally {
-      setIsTransactionsLoading(false)
+      if (generation === dbGenerationRef.current && requestId === transactionsPageRequestId.current) setIsTransactionsLoading(false)
     }
   }
+
+  const refreshTransactions = useEffectEvent(handleTransactionsPageChange)
+  useEffect(() => {
+    if (activeMenu !== 'tranzactii' || !transactionsRefresh || isNoteSaving || !hasDbSource || !hasTransactionsTable) return
+    let cancelled = false
+    const { id, firstPage } = transactionsRefresh
+    void refreshTransactions(firstPage ? 0 : transactionsOffset, () => !cancelled, true).then((success) => {
+      if (!cancelled && success) setTransactionsRefresh((pending) => pending?.id === id ? null : pending)
+    })
+    return () => { cancelled = true }
+  }, [activeMenu, transactionsRefresh, transactionsOffset, isNoteSaving, hasDbSource, hasTransactionsTable, dbGeneration])
 
   const handleTrTypeFilterChange = async (event: ChangeEvent<HTMLSelectElement>) => {
     const nextSelectedType = event.target.value
@@ -2380,8 +2413,7 @@ function App() {
                   <label style={{ display: 'grid', gap: '6px' }}>
                     <input
                       aria-label='Note value'
-                      type='number'
-                      step='any'
+                      type='text'
                       inputMode='decimal'
                       value={newNoteValue}
                       onChange={(event) => setNewNoteValue(event.target.value)}
@@ -2460,8 +2492,7 @@ function App() {
                       <label style={{ display: 'grid', gap: '6px' }}>
                         <input
                           aria-label='My account value'
-                          type='number'
-                          step='any'
+                          type='text'
                           inputMode='decimal'
                           value={newNoteAccountValue}
                           onChange={(event) => {
@@ -2685,6 +2716,17 @@ function App() {
         )}
         {activeMenu === 'tranzactii' && (
           <div style={{ display: 'grid', gap: '12px' }}>
+            {dbError && (
+              <p role='alert' style={{ margin: 0, color: '#b42318' }}>
+                {dbError}{' '}
+                {transactionsRefresh && (
+                  <button type='button' disabled={isTransactionsLoading} onClick={() => {
+                    const id = ++transactionsRefreshId.current
+                    setTransactionsRefresh((pending) => pending ? { ...pending, id } : null)
+                  }}>Reincearca</button>
+                )}
+              </p>
+            )}
 
             {!dbFileName && (
               <p style={{ margin: 0, color: '#666' }}>
