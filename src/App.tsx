@@ -1,6 +1,6 @@
 import { type ChangeEvent, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { parseAmount } from './amount'
+import { formatAmountInput, parseAmount, serializeAmount } from './amount'
 import { getLatestLocalCurrencyRows, getLocalCurrencyRate, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
 import { currencyDateTimestamp } from './sqlite/currencyDate'
 import type { LatestCurrencyRow } from './sqlite/currencyRows'
@@ -55,6 +55,7 @@ const VALUE_SUM_FORMATTER = new Intl.NumberFormat('ro-RO', {
   maximumFractionDigits: 2,
 })
 const TRANSACTION_AMOUNT_FORMATTER = new Intl.NumberFormat('ro-RO', {
+  minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 })
 const EXCHANGE_RATE_FORMATTER = new Intl.NumberFormat('en-US', {
@@ -287,14 +288,14 @@ const PERIOD_ROWS: Array<{ key: MonthlyTotalsKey; label: string }> = [
   { key: 'budget', label: 'Budget' },
 ]
 const NEW_NOTE_TYPES = [
-  { value: 'INCOME', label: 'INCOME (Money earned)', phrase: 'I have earned from', settingsKey: 'incomes', background: '#e4f4e7' },
-  { value: 'EXPENSE', label: 'EXPENSE (Money spent)', phrase: 'I have spent for', settingsKey: 'categories', background: '#fbe5e5' },
-  { value: 'BUDGET', label: 'BUDGET (Plan expense)', phrase: 'I plan (budget) to spend for', settingsKey: 'categories', background: '#e5efff' },
-  { value: 'GIVEN_TO', label: 'GIVEN_TO (Internal transfer)', phrase: 'I have given to', settingsKey: 'accounts', background: '#fbe5e5' },
-  { value: 'RECEIVED_FROM', label: 'RECEIVED_FROM (Internal transfer)', phrase: 'I have received from', settingsKey: 'accounts', background: '#e4f4e7' },
-  { value: 'LEND', label: 'LEND (Money given)', phrase: 'I have given (Lend) to', settingsKey: 'partner_accounts', background: '#fbe5e5' },
-  { value: 'LOAN', label: 'LOAN (Money received)', phrase: 'I have received (Loan) from', settingsKey: 'partner_accounts', background: '#e4f4e7' },
-  { value: 'ASSET_ADJ', label: 'ASSET_ADJ (Assets value adjustment)', phrase: 'I adjust the value of', settingsKey: 'fix', background: '#e5efff' },
+  { value: 'INCOME', label: 'INCOME (Money earned)', phrase: 'I have earned from', settingsKey: 'incomes', background: '#9bd6a9' },
+  { value: 'EXPENSE', label: 'EXPENSE (Money spent)', phrase: 'I have spent for', settingsKey: 'categories', background: '#f3a5a5' },
+  { value: 'BUDGET', label: 'BUDGET (Plan expense)', phrase: 'I plan (budget) to spend for', settingsKey: 'categories', background: '#a3c4f2' },
+  { value: 'GIVEN_TO', label: 'GIVEN_TO (Internal transfer)', phrase: 'I have given to', settingsKey: 'accounts', background: '#f3a5a5' },
+  { value: 'RECEIVED_FROM', label: 'RECEIVED_FROM (Internal transfer)', phrase: 'I have received from', settingsKey: 'accounts', background: '#9bd6a9' },
+  { value: 'LEND', label: 'LEND (Money given)', phrase: 'I have given (Lend) to', settingsKey: 'partner_accounts', background: '#f3a5a5' },
+  { value: 'LOAN', label: 'LOAN (Money received)', phrase: 'I have received (Loan) from', settingsKey: 'partner_accounts', background: '#9bd6a9' },
+  { value: 'ASSET_ADJ', label: 'ASSET_ADJ (Assets value adjustment)', phrase: 'I adjust the value of', settingsKey: 'fix', background: '#a3c4f2' },
 ] as const
 
 function getLocalDateInputValueFromDate(date: Date): string {
@@ -403,7 +404,7 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
       {targets.map((target) => {
         const rate = current?.rates[target]?.multiplier
         const converted = rate == null ? null : parsedAmount * rate
-        return `${converted !== null && Number.isFinite(converted) ? VALUE_SUM_FORMATTER.format(converted) : '–'} ${target}`
+        return `${converted !== null && Number.isFinite(converted) ? TRANSACTION_AMOUNT_FORMATTER.format(converted) : '–'} ${target}`
       }).join(' / ')}
       {hasError && <> <button type='button' onClick={() => setRetry((value) => value + 1)} style={{ fontSize: 'inherit', padding: '2px 6px' }}>Reincearca</button></>}
       {showRates && current && dates.length > 0 && (
@@ -665,9 +666,25 @@ function LatestCurrenciesWidget({ isRemote, file, generation }: { isRemote: bool
   )
 }
 
+function NoteAmountInput({ label, value, onChange }: { label: string; value: string; onChange: (event: ChangeEvent<HTMLInputElement>) => void }) {
+  const [focused, setFocused] = useState(false)
+  return (
+    <input
+      aria-label={label}
+      type='text'
+      inputMode='decimal'
+      value={focused ? value : formatAmountInput(value)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+      onChange={onChange}
+      style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
+    />
+  )
+}
+
 function App() {
   const [activeMenu, setActiveMenu] = useState<MenuItem>('dashboard')
-  const [newNoteType, setNewNoteType] = useState('')
+  const [newNoteType, setNewNoteType] = useState('EXPENSE')
   const [newNoteSetting, setNewNoteSetting] = useState('')
   const [newNoteDate, setNewNoteDate] = useState(getLocalDateInputValue)
   const [newNoteValue, setNewNoteValue] = useState('0')
@@ -871,7 +888,7 @@ function App() {
         const converted = amount * conversion.multiplier
         if (!Number.isFinite(converted)) throw new Error('Valoarea convertita este invalida.')
         if (isCurrent() && editVersion === accountValueEditRef.current) {
-          setNewNoteAccountValue(String(Number(converted.toFixed(2))))
+          setNewNoteAccountValue(serializeAmount(converted))
         }
       } catch (error) {
         if (isCurrent() && editVersion === accountValueEditRef.current) setConversionError(toErrorMessage(error))
@@ -921,7 +938,7 @@ function App() {
     setEditingTransactionId(null)
     setNoteMessage(null)
     setConversionError('')
-    setNewNoteType('')
+    setNewNoteType('EXPENSE')
     setNewNoteSetting('')
     setNewNoteDate(getLocalDateInputValue())
     setNewNoteValue('0')
@@ -993,11 +1010,7 @@ function App() {
       // Expense-like types: destination positive, source negative. Income-like: the opposite.
       const destSign = ['INCOME', 'RECEIVED_FROM', 'LOAN'].includes(noteType.value) ? -1 : 1
       const srcSign = -destSign
-      const num = (value: number, sign: number) => {
-        const rounded = Number((sign * value).toFixed(2))
-        if (!Number.isFinite(rounded)) throw new Error('Valoare convertita invalida.')
-        return String(rounded === 0 ? 0 : rounded)
-      }
+      const num = serializeAmount
       const fields: Record<string, string> = {
         trDate: String(dateMs),
         trType: noteType.value,
@@ -1078,13 +1091,13 @@ function App() {
     const valuePart = trValueIndex >= 0 ? row[trValueIndex] ?? '' : ''
     const currencyPart = (trCurrencyIndex >= 0 ? row[trCurrencyIndex] ?? '' : '') ||
       (trCurrencyDestIndex >= 0 ? row[trCurrencyDestIndex] ?? '' : '')
-    const combinedValue = [valuePart, currencyPart].filter(Boolean).join(' ')
     const baseCurrency = currencyLabel(settingsMenuValues.basecurrency, '').toUpperCase()
     const referenceCurrency = currencyLabel(settingsMenuValues.referencecurrency, '').toUpperCase()
     const formatAmount = (raw: string) => {
       const amount = Number(raw.trim().replaceAll(' ', '').replace(',', '.'))
       return Number.isFinite(amount) ? TRANSACTION_AMOUNT_FORMATTER.format(amount) : raw
     }
+    const combinedValue = [valuePart.trim() ? formatAmount(valuePart) : '', currencyPart].filter(Boolean).join(' ')
     const secondaryValues = [
       { raw: trValueBaseIndex >= 0 ? row[trValueBaseIndex] ?? '' : '', currency: baseCurrency },
       { raw: trValueRefIndex >= 0 ? row[trValueRefIndex] ?? '' : '', currency: referenceCurrency },
@@ -2182,7 +2195,9 @@ function App() {
   return (
     <div className='finance-app' style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <h1 className='finance-title' style={{ margin: 0 }}>{MENU_TITLES[activeMenu]}</h1>
+        <h1 className='finance-title' style={{ margin: 0 }}>
+          {activeMenu === 'new-note' && editingTransactionId !== null ? 'Update Note' : MENU_TITLES[activeMenu]}
+        </h1>
 
         <div ref={menuContainerRef} style={{ position: 'relative' }}>
           <button
@@ -2221,7 +2236,7 @@ function App() {
             >
               <button
                 onClick={() => {
-                  if (editingTransactionId !== null) resetNoteForm()
+                  resetNoteForm()
                   setActiveMenu('new-note')
                   setIsCommandsOpen(false)
                 }}
@@ -2340,7 +2355,6 @@ function App() {
         {activeMenu === 'fixer-log' && <FixerLogView />}
         {activeMenu === 'new-note' && (
           <div style={{ display: 'grid', gap: '16px', maxWidth: '480px' }}>
-            <h2 style={{ margin: 0 }}>{editingTransactionId !== null ? 'Update note' : 'New Note'}</h2>
             <label style={{ display: 'grid', gap: '6px' }}>
               <select
                 aria-label='Type'
@@ -2379,6 +2393,7 @@ function App() {
                     padding: '12px',
                     borderRadius: '8px',
                     background: selectedNewNoteType.background,
+                    color: '#454545',
                     fontWeight: 600,
                     textAlign: 'left',
                   }}
@@ -2411,13 +2426,10 @@ function App() {
                 </label>
                 <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(100px, 0.7fr)', gap: '10px' }}>
                   <label style={{ display: 'grid', gap: '6px' }}>
-                    <input
-                      aria-label='Note value'
-                      type='text'
-                      inputMode='decimal'
+                    <NoteAmountInput
+                      label='Note value'
                       value={newNoteValue}
                       onChange={(event) => setNewNoteValue(event.target.value)}
-                      style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
                     />
                   </label>
                   <label style={{ display: 'grid', gap: '6px' }}>
@@ -2455,6 +2467,7 @@ function App() {
                         padding: '12px',
                         borderRadius: '8px',
                         background: selectedNewNoteType.background,
+                        color: '#454545',
                         fontWeight: 600,
                         textAlign: 'left',
                       }}
@@ -2490,17 +2503,14 @@ function App() {
                     </div>
                     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(100px, 0.7fr)', gap: '10px' }}>
                       <label style={{ display: 'grid', gap: '6px' }}>
-                        <input
-                          aria-label='My account value'
-                          type='text'
-                          inputMode='decimal'
+                        <NoteAmountInput
+                          label='My account value'
                           value={newNoteAccountValue}
                           onChange={(event) => {
                             accountValueEditRef.current += 1
                             setConversionError('')
                             setNewNoteAccountValue(event.target.value)
                           }}
-                          style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
                         />
                       </label>
                       <label style={{ display: 'grid', gap: '6px' }}>
@@ -2546,6 +2556,7 @@ function App() {
                     padding: '12px',
                     borderRadius: '8px',
                     background: selectedNewNoteType.background,
+                    color: '#454545',
                     fontWeight: 600,
                     textAlign: 'left',
                   }}
@@ -2554,10 +2565,10 @@ function App() {
                 </div>
                 <textarea
                   aria-label='Note description'
-                  rows={4}
+                  rows={2}
                   value={newNoteDescription}
                   onChange={(event) => setNewNoteDescription(event.target.value)}
-                  style={{ boxSizing: 'border-box', width: '100%', minHeight: '120px', padding: '8px 10px', resize: 'vertical' }}
+                  style={{ boxSizing: 'border-box', width: '100%', padding: '8px 10px', resize: 'vertical' }}
                 />
                 <div style={{ fontSize: '13px', textAlign: 'left' }}>on the occasion of</div>
                 <select

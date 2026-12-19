@@ -4,10 +4,12 @@ import { createServer } from 'vite'
 
 let server
 let parseAmount
+let serializeAmount
+let formatAmountInput
 
 before(async () => {
   server = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' })
-  ;({ parseAmount } = await server.ssrLoadModule('/src/amount.ts'))
+  ;({ parseAmount, serializeAmount, formatAmountInput } = await server.ssrLoadModule('/src/amount.ts'))
 })
 
 after(async () => { await server?.close() })
@@ -31,3 +33,26 @@ test('retains the difference between zero and invalid input', () => {
   assert.equal(parseAmount('0.00'), 0)
   assert.equal(parseAmount('bad'), null)
 })
+
+test('serializes calculated values without rounding to two decimal places', () => {
+  assert.equal(serializeAmount(1.23456789), '1.23456789')
+  assert.equal(serializeAmount(1.23456789, -1), '-1.23456789')
+  assert.equal(serializeAmount(0.0001234), '0.0001234')
+  assert.equal(serializeAmount(0, -1), '0')
+  assert.equal(serializeAmount(5 / 3), String(5 / 3))
+  assert.throws(() => serializeAmount(Infinity))
+  assert.throws(() => serializeAmount(NaN))
+})
+
+test('formats display to two decimals without modifying the original value', () => {
+  const raw = '12.3456789'
+  assert.equal(formatAmountInput(raw), '12,35')
+  assert.equal(raw, '12.3456789')
+  assert.equal(serializeAmount(parseAmount(raw)), '12.3456789')
+  assert.equal(formatAmountInput('0,0012'), '0,00')
+  assert.equal(formatAmountInput('4'), '4,00')
+  assert.equal(formatAmountInput(''), '')
+  assert.equal(formatAmountInput('-'), '-')
+  assert.equal(formatAmountInput('1,2.3'), '1,2.3')
+})
+
