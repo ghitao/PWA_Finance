@@ -1,7 +1,7 @@
 {
   "name": "cover-pwa",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "scripts": {
     "dev": "node --use-system-ca node_modules/vite/bin/vite.js",
