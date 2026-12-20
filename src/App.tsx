@@ -1,7 +1,7 @@
-import { type ChangeEvent, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
+import { type ChangeEvent, type FormEvent, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { formatAmountInput, parseAmount, serializeAmount } from './amount'
-import { getLatestLocalCurrencyRows, getLocalCurrencyRate, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
+import { getLatestLocalCurrencyRows, getLocalCurrencyRate, getLocalExpenseDestinationTotals, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
 import { currencyDateTimestamp } from './sqlite/currencyDate'
 import type { LatestCurrencyRow } from './sqlite/currencyRows'
 import { getFixerLog, subscribeFixerLog } from './api/fixerLog'
@@ -9,12 +9,17 @@ import {
   clearRemoteDbCache,
   DB_API_URL,
   getAccountTotals,
+  getExpenseDestinationTotals,
   getLatestRemoteCurrencyRows,
   getRemoteCurrencyRate,
   getMonthlyTotals,
   getYearlyTotals,
   getStoredDbApiKey,
+  getMeterReadings,
+  updateMeterReading,
+  deleteMeterReading,
   inspectRemoteDb,
+  addMeterReading,
   reloadRemoteSettings,
   storeDbApiKey,
   updateSettingEnabled,
@@ -27,22 +32,25 @@ import {
   type AccountTotal,
   type MonthlyTotals,
   type MonthlyTotalsKey,
+  type MeterReading,
 } from './api/dbApi'
 
-type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'setari' | 'new-note' | 'fixer-log'
+type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'meters' | 'setari' | 'new-note' | 'fixer-log'
 const MENU_TITLES: Record<MenuItem, string> = {
   'new-note': 'New Note',
   dashboard: 'Dashboard',
   tranzactii: 'Transactions',
+  expenses: 'Expenses',
+  meters: 'Meters',
   setari: 'Settings',
   comenzi: 'Commands',
   'fixer-log': 'FixerLog',
 }
 type SortColumn = 'date' | 'value'
 type SortDirection = 'asc' | 'desc'
-type SettingsSubmenuKey = 'accounts' | 'partner_accounts' | 'categories' | 'events' | 'incomes' | 'currencies' | 'basecurrency' | 'referencecurrency' | 'fix' | 'dashboard preferences' | 'advisor preferences' | 'fixerio_key'
-type NewNoteSettingsKey = 'incomes' | 'accounts' | 'categories' | 'partner_accounts' | 'fix'
-const TRANSACTION_TABLE_HEADERS = ['Date', 'Type', 'For', 'Description', 'Value'] as const
+type SettingsSubmenuKey = 'accounts' | 'partner_accounts' | 'categories' | 'meters' | 'events' | 'incomes' | 'currencies' | 'basecurrency' | 'referencecurrency' | 'fix' | 'dashboard preferences' | 'advisor preferences' | 'fixerio_key'
+type NewNoteSettingsKey = 'incomes' | 'accounts' | 'categories' | 'partner_accounts' | 'fix' | 'meters'
+const TRANSACTION_DESKTOP_HEADERS = ['Date', 'Type', 'Account', 'For', 'Event', 'Description', 'Value'] as const
 const DEFAULT_TRANSACTIONS_PAGE_SIZE = 100
 const DATE_ONLY_FORMATTER = new Intl.DateTimeFormat('ro-RO')
 const DEFAULT_REMOTE_DB_URL = (import.meta.env.VITE_DEFAULT_DB_URL ?? '').trim()
@@ -54,6 +62,7 @@ const VALUE_SUM_FORMATTER = new Intl.NumberFormat('ro-RO', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 })
+const METER_INDEX_FORMATTER = new Intl.NumberFormat('ro-RO', { maximumFractionDigits: 6 })
 const TRANSACTION_AMOUNT_FORMATTER = new Intl.NumberFormat('ro-RO', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
@@ -67,6 +76,7 @@ const LATEST_RATE_FORMATTER = new Intl.NumberFormat('en-US', { maximumFractionDi
 const PERIOD_TOTAL_FORMATTER = new Intl.NumberFormat('ro-RO', {
   maximumFractionDigits: 0,
 })
+const EXPENSE_CHART_COLORS = ['#ef4444', '#f97316', '#eab308', '#22c55e', '#14b8a6', '#3b82f6', '#8b5cf6', '#ec4899']
 
 type InspectedDbInfo = Awaited<ReturnType<typeof inspectLocalSqlite>>
 type SettingsMenuEntry = InspectedDbInfo['settingsMenu'][SettingsSubmenuKey][number]
@@ -76,6 +86,7 @@ const EMPTY_SETTINGS_MENU: InspectedDbInfo['settingsMenu'] = {
   accounts: [],
   partner_accounts: [],
   categories: [],
+  meters: [],
   events: [],
   incomes: [],
   currencies: [],
@@ -96,6 +107,7 @@ const SETTINGS_SUBMENUS: Array<{ key: SettingsSubmenuKey; label: string }> = [
   { key: 'accounts', label: 'Accounts' },
   { key: 'partner_accounts', label: 'Partners' },
   { key: 'categories', label: 'Categories' },
+  { key: 'meters', label: 'Meters' },
   { key: 'events', label: 'Events' },
   { key: 'incomes', label: 'Incomes' },
   { key: 'currencies', label: 'Currencies' },
@@ -110,6 +122,23 @@ const SETTINGS_SUBTYPE_OPTIONS: Partial<Record<SettingsSubmenuKey, string[]>> = 
   accounts: ['cash', 'credit', 'debit', 'deposit'],
   incomes: ['active', 'passive'],
   fix: ['vehicle', 'property', 'furniture', 'household', 'electronics', 'jewelry', 'pension'],
+  meters: ['apa', 'gas', 'electricity', 'distance'],
+}
+const METER_CURRENCY_BY_SUBTYPE: Record<string, string> = {
+  apa: 'm³',
+  gas: 'm³',
+  electricity: 'kWh',
+  distance: 'km',
+}
+
+function meterSubtypeFromCurrency(currency: string, currentSubtype: string): string | undefined {
+  const normalizedCurrency = currency.trim().toLowerCase().replace('³', '3')
+  if (normalizedCurrency === 'm3') {
+    return currentSubtype === 'gas' ? 'gas' : 'apa'
+  }
+  if (normalizedCurrency === 'kwh') return 'electricity'
+  if (normalizedCurrency === 'km') return 'distance'
+  return undefined
 }
 
 function DesktopActionsMenu({ label, onEdit, onCopy, onDelete }: {
@@ -290,6 +319,7 @@ const PERIOD_ROWS: Array<{ key: MonthlyTotalsKey; label: string }> = [
 const NEW_NOTE_TYPES = [
   { value: 'INCOME', label: 'INCOME (Money earned)', phrase: 'I have earned from', settingsKey: 'incomes', background: '#9bd6a9' },
   { value: 'EXPENSE', label: 'EXPENSE (Money spent)', phrase: 'I have spent for', settingsKey: 'categories', background: '#f3a5a5' },
+  { value: 'METER_INDEX', label: 'METER INDEX', phrase: 'The index for meter', settingsKey: 'meters', background: '#a3c4f2' },
   { value: 'BUDGET', label: 'BUDGET (Plan expense)', phrase: 'I plan (budget) to spend for', settingsKey: 'categories', background: '#a3c4f2' },
   { value: 'GIVEN_TO', label: 'GIVEN_TO (Internal transfer)', phrase: 'I have given to', settingsKey: 'accounts', background: '#f3a5a5' },
   { value: 'RECEIVED_FROM', label: 'RECEIVED_FROM (Internal transfer)', phrase: 'I have received from', settingsKey: 'accounts', background: '#9bd6a9' },
@@ -632,6 +662,669 @@ function AccountsWidget({ isRemote, accountNames, currencies }: { isRemote: bool
     </div>
   )
 }
+function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, eventNames, currencies }: {
+  isRemote: boolean
+  file: File | null
+  generation: number
+  includeAssetExpenses: boolean
+  eventNames: string[]
+  currencies: CurrencyLabels
+}) {
+  const [totals, setTotals] = useState<Array<{
+    name: string
+    expenseBase: number
+    expenseRef: number
+    budgetBase: number
+    budgetRef: number
+  }>>([])
+  const [error, setError] = useState('')
+  const [isLoading, setIsLoading] = useState(false)
+  const [fromDateInput, setFromDateInput] = useState(() => {
+    const now = new Date()
+    return getLocalDateInputValueFromDate(new Date(now.getFullYear(), now.getMonth(), 1))
+  })
+  const [toDateInput, setToDateInput] = useState(() => {
+    const now = new Date()
+    return getLocalDateInputValueFromDate(new Date(now.getFullYear(), now.getMonth() + 1, 0))
+  })
+  const [appliedFromDate, setAppliedFromDate] = useState(fromDateInput)
+  const [appliedToDate, setAppliedToDate] = useState(toDateInput)
+  const [dateFilterError, setDateFilterError] = useState('')
+  const [eventFilter, setEventFilter] = useState('')
+  const [pieCurrency, setPieCurrency] = useState<'base' | 'reference'>('reference')
+  const [viewMode, setViewMode] = useState<'bars' | 'pie'>('bars')
+  const [selectedPieDestination, setSelectedPieDestination] = useState('')
+  const [periodMode, setPeriodMode] = useState<'month' | 'year' | null>('month')
+  const pendingPeriodDateRef = useRef<string | null>(null)
+  const periodDateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [monthCursor, setMonthCursor] = useState(() => {
+    const now = new Date()
+    return { year: now.getFullYear(), month: now.getMonth() }
+  })
+
+  const clearPeriodDateTimer = () => {
+    if (periodDateTimerRef.current !== null) {
+      clearTimeout(periodDateTimerRef.current)
+      periodDateTimerRef.current = null
+    }
+  }
+
+  const applyPeriodRange = (year: number, month: number, mode: 'month' | 'year') => {
+    const from = getLocalDateInputValueFromDate(mode === 'year' ? new Date(year, 0, 1) : new Date(year, month, 1))
+    const to = getLocalDateInputValueFromDate(mode === 'year' ? new Date(year, 11, 31) : new Date(year, month + 1, 0))
+    setFromDateInput(from)
+    setToDateInput(to)
+    setAppliedFromDate(from)
+    setAppliedToDate(to)
+    setDateFilterError('')
+  }
+
+  const applyPeriodForDate = (value: string) => {
+    const [year, month] = value.split('-').map(Number)
+    if (!year || !month || !periodMode) return
+    const next = { year, month: month - 1 }
+    setMonthCursor(next)
+    pendingPeriodDateRef.current = null
+    applyPeriodRange(next.year, next.month, periodMode)
+  }
+
+  const commitPendingPeriodDate = () => {
+    clearPeriodDateTimer()
+    if (pendingPeriodDateRef.current) applyPeriodForDate(pendingPeriodDateRef.current)
+  }
+
+  const togglePeriodMode = (mode: 'month' | 'year') => {
+    clearPeriodDateTimer()
+    pendingPeriodDateRef.current = null
+    if (periodMode === mode) {
+      setPeriodMode(null)
+      return
+    }
+    setPeriodMode(mode)
+    applyPeriodRange(monthCursor.year, monthCursor.month, mode)
+  }
+
+  const shiftPeriod = (delta: number) => {
+    if (!periodMode) return
+    const shifted = periodMode === 'year'
+      ? new Date(monthCursor.year + delta, 0, 1)
+      : new Date(monthCursor.year, monthCursor.month + delta, 1)
+    const next = { year: shifted.getFullYear(), month: shifted.getMonth() }
+    setMonthCursor(next)
+    applyPeriodRange(next.year, next.month, periodMode)
+  }
+
+  const applyDateFilter = () => {
+    if (fromDateInput && toDateInput && fromDateInput > toDateInput) {
+      setDateFilterError('Data From trebuie sa fie mai mica sau egala cu data To.')
+      return
+    }
+    clearPeriodDateTimer()
+    pendingPeriodDateRef.current = null
+    setPeriodMode(null)
+    setDateFilterError('')
+    setAppliedFromDate(fromDateInput)
+    setAppliedToDate(fromDateInput ? toDateInput : '')
+  }
+
+  const resetDateFilter = () => {
+    clearPeriodDateTimer()
+    pendingPeriodDateRef.current = null
+    setFromDateInput('')
+    setToDateInput('')
+    setAppliedFromDate('')
+    setAppliedToDate('')
+    setDateFilterError('')
+    setPeriodMode(null)
+  }
+
+  useEffect(() => {
+    return () => clearPeriodDateTimer()
+  }, [])
+
+  useEffect(() => {
+    if (!isRemote && !file) {
+      setTotals([])
+      return
+    }
+    let cancelled = false
+    setIsLoading(true)
+    setError('')
+    const request = isRemote
+      ? getExpenseDestinationTotals(includeAssetExpenses, appliedFromDate, appliedToDate, eventFilter)
+      : getLocalExpenseDestinationTotals(file!, includeAssetExpenses, appliedFromDate, appliedToDate, eventFilter)
+    request.then((result) => {
+      if (!cancelled) setTotals(result)
+    }).catch((requestError: unknown) => {
+      if (!cancelled) {
+        setTotals([])
+        setError(toErrorMessage(requestError))
+      }
+    }).finally(() => {
+      if (!cancelled) setIsLoading(false)
+    })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isRemote, file, generation, includeAssetExpenses, appliedFromDate, appliedToDate, eventFilter])
+
+  const selectedCurrencyValue = (base: number, ref: number) => Math.abs(pieCurrency === 'base' ? base : ref)
+  const pieCurrencyCode = pieCurrency === 'base' ? currencies.base : currencies.ref
+  const sortedTotals = totals
+    .map((item) => ({
+      ...item,
+      selectedExpenseValue: selectedCurrencyValue(item.expenseBase, item.expenseRef),
+      selectedBudgetValue: selectedCurrencyValue(item.budgetBase, item.budgetRef),
+    }))
+    .sort((a, b) => b.selectedExpenseValue - a.selectedExpenseValue)
+  const maxValue = Math.max(1, ...sortedTotals.flatMap((item) => [item.selectedExpenseValue, item.selectedBudgetValue]))
+  const pieRows = sortedTotals
+    .map((item) => ({ ...item, pieExpenseValue: item.selectedExpenseValue }))
+    .filter((item) => item.pieExpenseValue > 0)
+    .sort((a, b) => b.pieExpenseValue - a.pieExpenseValue)
+  const pieTotal = pieRows.reduce((total, item) => total + item.pieExpenseValue, 0)
+  const totalExpenses = sortedTotals.reduce((total, item) => total + item.selectedExpenseValue, 0)
+  const totalBudget = sortedTotals.reduce((total, item) => total + item.selectedBudgetValue, 0)
+  let pieStartAngle = -Math.PI / 2
+  const pieSlices = pieRows.map((item, index) => {
+    const startAngle = pieStartAngle
+    const endAngle = startAngle + (item.pieExpenseValue / pieTotal) * Math.PI * 2
+    pieStartAngle = endAngle
+    return {
+      ...item,
+      color: EXPENSE_CHART_COLORS[index % EXPENSE_CHART_COLORS.length],
+      labelX: 300 + 190 * Math.cos((startAngle + endAngle) / 2),
+      labelY: 300 + 190 * Math.sin((startAngle + endAngle) / 2),
+      path: endAngle - startAngle >= Math.PI * 2 - 0.000001
+        ? 'M 300 20 A 280 280 0 1 1 300 580 A 280 280 0 1 1 300 20 Z'
+        : (() => {
+            const x1 = 300 + 280 * Math.cos(startAngle)
+            const y1 = 300 + 280 * Math.sin(startAngle)
+            const x2 = 300 + 280 * Math.cos(endAngle)
+            const y2 = 300 + 280 * Math.sin(endAngle)
+            const largeArc = endAngle - startAngle > Math.PI ? 1 : 0
+            return `M 300 300 L ${x1} ${y1} A 280 280 0 ${largeArc} 1 ${x2} ${y2} Z`
+          })(),
+    }
+  })
+  const selectedPieItem = sortedTotals.find((item) => item.name === selectedPieDestination)
+
+  return (
+    <div className='monthly-widget'>
+      {!isRemote && !file && <p className='monthly-widget__note'>Conecteaza-te la o baza (Comenzi) ca sa vezi cheltuielile.</p>}
+      {error && <p className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+        <label htmlFor='expenses-currency-filter'>Currency:</label>
+        <select
+          id='expenses-currency-filter'
+          value={pieCurrency}
+          onChange={(event) => setPieCurrency(event.target.value as 'base' | 'reference')}
+          disabled={isLoading}
+          style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }}
+        >
+          <option value='base'>Base ({currencies.base})</option>
+          <option value='reference'>Reference ({currencies.ref})</option>
+        </select>
+        <label htmlFor='expenses-event-filter'>Event:</label>
+        <select
+          id='expenses-event-filter'
+          value={eventFilter}
+          onChange={(event) => setEventFilter(event.target.value)}
+          disabled={isLoading || eventNames.length === 0}
+          style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }}
+        >
+          <option value=''>All events</option>
+          {eventNames.map((name) => <option key={name} value={name}>{name}</option>)}
+        </select>
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+        <label htmlFor='expenses-from-date-filter'>From:</label>
+        <input
+          id='expenses-from-date-filter'
+          type='date'
+          value={fromDateInput}
+          onBlur={commitPendingPeriodDate}
+          onChange={(event) => {
+            const value = event.target.value
+            if (periodMode && value) {
+              setFromDateInput(value)
+              pendingPeriodDateRef.current = value
+              clearPeriodDateTimer()
+              periodDateTimerRef.current = setTimeout(() => {
+                if (pendingPeriodDateRef.current === value) applyPeriodForDate(value)
+              }, 150)
+            } else {
+              clearPeriodDateTimer()
+              pendingPeriodDateRef.current = null
+              setFromDateInput(value)
+              const [year, month] = value.split('-').map(Number)
+              if (year && month) setMonthCursor({ year, month: month - 1 })
+              if (!value) setPeriodMode(null)
+            }
+          }}
+          disabled={isLoading}
+          style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }}
+        />
+        <label htmlFor='expenses-to-date-filter'>To:</label>
+        <input
+          id='expenses-to-date-filter'
+          type='date'
+          value={toDateInput}
+          onChange={(event) => {
+            clearPeriodDateTimer()
+            pendingPeriodDateRef.current = null
+            setToDateInput(event.target.value)
+            setPeriodMode(null)
+          }}
+          disabled={isLoading}
+          style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }}
+        />
+        <button type='button' onClick={applyDateFilter} disabled={isLoading} style={{ padding: '8px 12px' }}>
+          Aplica data
+        </button>
+        <button
+          type='button'
+          onClick={resetDateFilter}
+          disabled={isLoading || (!fromDateInput && !toDateInput && !appliedFromDate && !appliedToDate)}
+          style={{ padding: '8px 12px' }}
+        >
+          Reset data
+        </button>
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <button
+          type='button'
+          aria-pressed={periodMode === 'year'}
+          onClick={() => togglePeriodMode('year')}
+          disabled={isLoading}
+          style={{
+            padding: '8px 12px',
+            border: '1px solid #9bbcf5',
+            borderRadius: '6px',
+            background: periodMode === 'year' ? '#dceafe' : '#fff',
+            cursor: isLoading ? 'not-allowed' : 'pointer',
+          }}
+        >
+          Year
+        </button>
+        <button
+          type='button'
+          aria-pressed={periodMode === 'month'}
+          onClick={() => togglePeriodMode('month')}
+          disabled={isLoading}
+          style={{
+            padding: '8px 12px',
+            border: '1px solid #9bbcf5',
+            borderRadius: '6px',
+            background: periodMode === 'month' ? '#dceafe' : '#fff',
+            cursor: isLoading ? 'not-allowed' : 'pointer',
+          }}
+        >
+          Month
+        </button>
+        <button type='button' onClick={() => shiftPeriod(-1)} disabled={isLoading || !periodMode} style={{ padding: '8px 12px' }}>
+          Prev
+        </button>
+        <button type='button' onClick={() => shiftPeriod(1)} disabled={isLoading || !periodMode} style={{ padding: '8px 12px' }}>
+          Next
+        </button>
+      </div>
+      {dateFilterError && <p className='monthly-widget__note monthly-widget__note--error' role='alert'>{dateFilterError}</p>}
+      {(isRemote || file) && (
+        <>
+          <div className='expenses-view-toggle' role='group' aria-label='Expenses chart view'>
+            <button type='button' aria-pressed={viewMode === 'bars'} onClick={() => setViewMode('bars')}>Bars</button>
+            <button type='button' aria-pressed={viewMode === 'pie'} onClick={() => setViewMode('pie')}>PieChart</button>
+          </div>
+          {viewMode === 'bars' ? (
+            <div className={`monthly-widget__rows${isLoading ? ' monthly-widget__rows--loading' : ''}`}>
+              {sortedTotals.map((item) => (
+                <div key={item.name} className='monthly-row'>
+                  <div className='monthly-row__label'>{item.name}</div>
+                  <div className='monthly-row__bars'>
+                    <div className='monthly-bar'>
+                      <div
+                        className='monthly-bar__fill monthly-bar__fill--expense'
+                        style={{ width: `${(item.selectedExpenseValue / maxValue) * 100}%` }}
+                      />
+                      <span className='monthly-bar__value'>
+                        Expenses: {VALUE_SUM_FORMATTER.format(item.selectedExpenseValue)} {pieCurrencyCode}
+                      </span>
+                    </div>
+                    <div className='monthly-bar'>
+                      <div
+                        className='monthly-bar__fill monthly-bar__fill--budget'
+                        style={{ width: `${(item.selectedBudgetValue / maxValue) * 100}%` }}
+                      />
+                      <span className='monthly-bar__value'>
+                        Budget: {VALUE_SUM_FORMATTER.format(item.selectedBudgetValue)} {pieCurrencyCode}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : pieSlices.length === 0 ? (
+            <p className='monthly-widget__note'>Nu exista cheltuieli pentru filtrele selectate.</p>
+          ) : (
+            <div className='expenses-pie-layout'>
+              <svg className='expenses-pie-chart' viewBox='0 0 600 600' role='group' aria-label='Expenses by destination'>
+                {pieSlices.map((slice) => (
+                  <path
+                    key={slice.name}
+                    d={slice.path}
+                    fill={slice.color}
+                    stroke={selectedPieDestination === slice.name ? '#111' : '#fff'}
+                    strokeWidth={selectedPieDestination === slice.name ? 4 : 1}
+                    role='button'
+                    tabIndex={0}
+                    aria-label={`${slice.name}: ${VALUE_SUM_FORMATTER.format(slice.pieExpenseValue)} ${pieCurrencyCode}`}
+                    aria-pressed={selectedPieDestination === slice.name}
+                    onClick={() => setSelectedPieDestination(slice.name)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault()
+                        setSelectedPieDestination(slice.name)
+                      }
+                    }}
+                  >
+                    <title>{`${slice.name}: ${VALUE_SUM_FORMATTER.format(slice.pieExpenseValue)} ${pieCurrencyCode}`}</title>
+                  </path>
+                ))}
+                <circle cx='300' cy='300' r='125' fill='#fff' pointerEvents='none' />
+                {pieSlices.map((slice) => (
+                  <text
+                    key={`label-${slice.name}`}
+                    x={slice.labelX}
+                    y={slice.labelY}
+                    textAnchor='middle'
+                    dominantBaseline='middle'
+                    fontSize='12'
+                    fontWeight='600'
+                    fill='#111'
+                    stroke='#fff'
+                    strokeWidth='3'
+                    paintOrder='stroke'
+                    pointerEvents='none'
+                  >
+                    <tspan x={slice.labelX} dy='-0.15em'>{slice.name}</tspan>
+                    <tspan x={slice.labelX} dy='1.2em'>
+                      {VALUE_SUM_FORMATTER.format(slice.pieExpenseValue)} {pieCurrencyCode}
+                    </tspan>
+                  </text>
+                ))}
+                <text x='300' y='262' textAnchor='middle' fill='#111'>
+                  <tspan x='300' fontSize='13' fill='#666'>Total Expenses</tspan>
+                  <tspan x='300' dy='21' fontSize='16' fontWeight='700'>
+                    {VALUE_SUM_FORMATTER.format(totalExpenses)} {pieCurrencyCode}
+                  </tspan>
+                  <tspan x='300' dy='27' fontSize='13' fill='#666'>Total Budget</tspan>
+                  <tspan x='300' dy='21' fontSize='16' fontWeight='700'>
+                    {VALUE_SUM_FORMATTER.format(totalBudget)} {pieCurrencyCode}
+                  </tspan>
+                </text>
+              </svg>
+              {selectedPieItem && (
+                <div className='expenses-pie-details' aria-live='polite'>
+                  <strong>{selectedPieItem.name}</strong>
+                      <span>
+                        Expenses: {VALUE_SUM_FORMATTER.format(selectedPieItem.selectedExpenseValue)} {pieCurrencyCode}
+                      </span>
+                      <span>
+                        Budget: {VALUE_SUM_FORMATTER.format(selectedPieItem.selectedBudgetValue)} {pieCurrencyCode}
+                      </span>
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: SettingsMenuEntry[] }) {
+  const meterOptions = meters.filter((meter) => meter.boEnabled && meter.name &&
+    meter.id !== undefined && Number.isSafeInteger(meter.id) && meter.id > 0)
+  const [selectedMeterId, setSelectedMeterId] = useState('')
+  const activeMeterId = meterOptions.some((meter) => String(meter.id) === selectedMeterId)
+    ? selectedMeterId
+    : String(meterOptions[0]?.id ?? '')
+  const selectedMeter = meterOptions.find((meter) => String(meter.id) === activeMeterId)
+  const [readingResult, setReadingResult] = useState<{
+    meterId: string
+    readings: MeterReading[]
+    error: string
+  } | null>(null)
+  const [refreshVersion, setRefreshVersion] = useState(0)
+  const [readingDraft, setReadingDraft] = useState<{
+    id: number | null
+    date: string
+    index: string
+    note: string
+  } | null>(null)
+  const [isSaving, setIsSaving] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const [actionMessage, setActionMessage] = useState('')
+
+  useEffect(() => {
+    if (!isRemote || !activeMeterId) return
+    let cancelled = false
+    getMeterReadings(Number(activeMeterId)).then((result) => {
+      if (!cancelled) setReadingResult({ meterId: activeMeterId, readings: result, error: '' })
+    }).catch((requestError: unknown) => {
+      if (!cancelled) {
+        setReadingResult({ meterId: activeMeterId, readings: [], error: toErrorMessage(requestError) })
+      }
+    })
+    return () => { cancelled = true }
+  }, [isRemote, activeMeterId, refreshVersion])
+  const currentReadingResult = readingResult?.meterId === activeMeterId ? readingResult : null
+  const readings = currentReadingResult?.readings ?? []
+  const error = currentReadingResult?.error ?? ''
+  const isLoading = currentReadingResult === null
+
+  const openReadingEditor = (reading: MeterReading, mode: 'edit' | 'copy') => {
+    setActionError('')
+    setActionMessage('')
+    setReadingDraft({
+      id: mode === 'edit' ? reading.id : null,
+      date: getLocalDateInputValueFromDate(new Date(reading.reading_date)),
+      index: String(reading.meter_index),
+      note: reading.note,
+    })
+  }
+
+  const saveReading = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!readingDraft || isSaving) return
+    if (!selectedMeter || !activeMeterId) {
+      setActionError('Alege un meter valid.')
+      return
+    }
+    const meterIndex = parseAmount(readingDraft.index)
+    if (meterIndex === null || meterIndex < 0) {
+      setActionError('Introdu un index valid, egal sau mai mare decat 0.')
+      return
+    }
+    const dateParts = readingDraft.date.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+    if (!dateParts) {
+      setActionError('Alege o data valida.')
+      return
+    }
+    const readingDate = new Date(Number(dateParts[1]), Number(dateParts[2]) - 1, Number(dateParts[3]))
+    if (getLocalDateInputValueFromDate(readingDate) !== readingDraft.date) {
+      setActionError('Alege o data valida.')
+      return
+    }
+    const fields = {
+      meter_id: activeMeterId,
+      reading_date: String(readingDate.getTime()),
+      meter_index: serializeAmount(meterIndex),
+      note: readingDraft.note.trim(),
+    }
+    setIsSaving(true)
+    setActionError('')
+    setActionMessage('')
+    try {
+      if (readingDraft.id === null) {
+        await addMeterReading(fields)
+        setActionMessage('Citirea a fost copiata.')
+      } else {
+        await updateMeterReading(readingDraft.id, fields)
+        setActionMessage('Citirea a fost actualizata.')
+      }
+      setReadingDraft(null)
+      setReadingResult(null)
+      setRefreshVersion((version) => version + 1)
+    } catch (requestError) {
+      setActionError(toErrorMessage(requestError))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  const removeReading = async (reading: MeterReading) => {
+    if (isSaving || !window.confirm(`Delete meter reading ${METER_INDEX_FORMATTER.format(reading.meter_index)}?`)) return
+    setIsSaving(true)
+    setActionError('')
+    setActionMessage('')
+    try {
+      await deleteMeterReading(reading.id)
+      setReadingResult(null)
+      setRefreshVersion((version) => version + 1)
+      setActionMessage('Citirea a fost stearsa.')
+    } catch (requestError) {
+      setActionError(toErrorMessage(requestError))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  if (!isRemote) {
+    return <p className='monthly-widget__note'>Meters este disponibil cu o conexiune API remote.</p>
+  }
+  if (meterOptions.length === 0) {
+    return <p className='monthly-widget__note'>Nu exista meters enabled cu ID valid.</p>
+  }
+
+  return (
+    <div className='monthly-widget' style={{ display: 'grid', gap: '12px' }}>
+      <label style={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', alignItems: 'center', gap: '10px', maxWidth: '480px' }}>
+        <span>Meter:</span>
+        <select
+          aria-label='Select meter'
+          value={activeMeterId}
+          onChange={(event) => {
+            setSelectedMeterId(event.target.value)
+            setReadingDraft(null)
+            setActionError('')
+            setActionMessage('')
+          }}
+          style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
+        >
+          {meterOptions.map((meter) => (
+            <option key={meter.id} value={meter.id}>{meter.name}</option>
+          ))}
+        </select>
+      </label>
+      {actionError && !readingDraft && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{actionError}</p>}
+      {actionMessage && <p role='status' className='monthly-widget__note'>{actionMessage}</p>}
+      {error ? (
+        <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{error}</p>
+      ) : isLoading ? (
+        <p role='status' className='monthly-widget__note'>Loading meter readings...</p>
+      ) : readings.length === 0 ? (
+        <p className='monthly-widget__note'>Nu exista citiri pentru acest meter.</p>
+      ) : (
+        <div className='finance-table-wrap' style={{ overflowX: 'auto' }}>
+          <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '620px', width: '100%' }}>
+            <thead>
+              <tr>
+                {['Date', 'Index', 'Consumption', 'Note'].map((column) => (
+                  <th key={column} className='finance-table-th' style={{ textAlign: 'left', borderBottom: '1px solid #ddd', padding: '8px' }}>
+                    {column}
+                  </th>
+                ))}
+                <th aria-label='Actions' className='finance-table-th' style={{ borderBottom: '1px solid #ddd', padding: '8px' }} />
+              </tr>
+            </thead>
+            <tbody>
+              {readings.map((reading, index) => {
+                const previousReading = readings[index + 1]
+                const consumption = previousReading ? reading.meter_index - previousReading.meter_index : null
+                return (
+                  <tr key={reading.id} className='finance-table-row'>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
+                      {DATE_ONLY_FORMATTER.format(new Date(reading.reading_date))}
+                    </td>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
+                      {METER_INDEX_FORMATTER.format(reading.meter_index)} {selectedMeter?.currency || ''}
+                    </td>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
+                      {consumption === null ? '-' : `${METER_INDEX_FORMATTER.format(consumption)} ${selectedMeter?.currency || ''}`}
+                    </td>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px' }}>
+                      {reading.note || '-'}
+                    </td>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', textAlign: 'right' }}>
+                      <DesktopActionsMenu
+                        label={`Actions for meter reading ${reading.id}`}
+                        onEdit={() => openReadingEditor(reading, 'edit')}
+                        onCopy={() => openReadingEditor(reading, 'copy')}
+                        onDelete={() => void removeReading(reading)}
+                      />
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {readingDraft && (
+        <div className='settings-edit-overlay' role='presentation' onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !isSaving) setReadingDraft(null)
+        }}>
+          <form
+            className='settings-edit-dialog'
+            role='dialog'
+            aria-modal='true'
+            aria-labelledby='meter-reading-dialog-title'
+            onSubmit={(event) => void saveReading(event)}
+          >
+            <h2 id='meter-reading-dialog-title'>{readingDraft.id === null ? 'Copy Meter Reading' : 'Edit Meter Reading'}</h2>
+            {actionError && <p role='alert' className='settings-edit-error'>{actionError}</p>}
+            <label>
+              <span>Meter</span>
+              <input value={selectedMeter?.name ?? ''} readOnly />
+            </label>
+            <label>
+              <span>Date</span>
+              <input type='date' value={readingDraft.date} onChange={(event) => setReadingDraft((draft) => draft && ({ ...draft, date: event.target.value }))} required />
+            </label>
+            <label>
+              <span>Index ({selectedMeter?.currency ?? ''})</span>
+              <NoteAmountInput
+                label='Meter index'
+                value={readingDraft.index}
+                onChange={(event) => setReadingDraft((draft) => draft && ({ ...draft, index: event.target.value }))}
+              />
+            </label>
+            <label>
+              <span>Note</span>
+              <textarea rows={3} value={readingDraft.note} onChange={(event) => setReadingDraft((draft) => draft && ({ ...draft, note: event.target.value }))} />
+            </label>
+            <div className='settings-edit-actions'>
+              <button type='submit' disabled={isSaving}>{isSaving ? 'Saving...' : readingDraft.id === null ? 'Create Copy' : 'Save'}</button>
+              <button type='button' onClick={() => setReadingDraft(null)} disabled={isSaving}>Cancel</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function LatestCurrenciesWidget({ isRemote, file, generation }: { isRemote: boolean; file: File | null; generation: number }) {
   const source = isRemote ? 'remote' : file
   const [result, setResult] = useState<{ source: File | 'remote'; generation: number; rows: LatestCurrencyRow[]; error: string } | null>(null)
@@ -724,17 +1417,27 @@ function App() {
   const [selectedCategory, setSelectedCategory] = useState('all')
   const [settingsMenuValues, setSettingsMenuValues] = useState<InspectedDbInfo['settingsMenu']>(EMPTY_SETTINGS_MENU)
   const selectedNewNoteType = NEW_NOTE_TYPES.find((type) => type.value === newNoteType)
+  const isMeterIndex = newNoteType === 'METER_INDEX'
   const newNoteSettingOptions = selectedNewNoteType
-    ? settingsMenuValues[selectedNewNoteType.settingsKey as NewNoteSettingsKey].filter((entry) => entry.boEnabled && entry.name)
+    ? settingsMenuValues[selectedNewNoteType.settingsKey as NewNoteSettingsKey].filter((entry) =>
+      entry.boEnabled && entry.name && (!isMeterIndex || (entry.id !== undefined && Number.isSafeInteger(entry.id) && entry.id > 0)),
+    )
     : []
-  const selectedNewNoteSetting = newNoteSettingOptions.find((entry) => entry.name === newNoteSetting)
+  const selectedNewNoteSetting = isMeterIndex
+    ? newNoteSettingOptions.find((entry) => String(entry.id) === newNoteSetting) ??
+      newNoteSettingOptions.find((entry) => entry.name === newNoteSetting)
+    : newNoteSettingOptions.find((entry) => entry.name === newNoteSetting)
   const newNoteAccountOptions = settingsMenuValues.accounts.filter((entry) => entry.boEnabled && entry.name)
   const newNoteEventOptions = settingsMenuValues.events.filter((entry) => entry.boEnabled && entry.name)
   const selectedNewNoteAccount = newNoteAccountOptions.find((entry) => entry.name === newNoteAccount)
   const usesSettingCurrency = selectedNewNoteType
-    ? ['accounts', 'partner_accounts', 'incomes'].includes(selectedNewNoteType.settingsKey)
+    ? ['accounts', 'partner_accounts', 'incomes', 'meters'].includes(selectedNewNoteType.settingsKey)
     : false
-  const associatedCurrency = usesSettingCurrency ? selectedNewNoteSetting?.currency.trim().toUpperCase() ?? '' : ''
+  const associatedCurrency = usesSettingCurrency
+    ? selectedNewNoteType?.settingsKey === 'meters'
+      ? selectedNewNoteSetting?.currency.trim() ?? ''
+      : selectedNewNoteSetting?.currency.trim().toUpperCase() ?? ''
+    : ''
   const referenceCurrency = settingsMenuValues.referencecurrency.find((entry) => entry.boEnabled)?.currency.trim().toUpperCase() ?? ''
   const fixerEntries = settingsMenuValues.fixerio_key.filter((entry) => entry.name.trim())
   const enabledFixerEntries = fixerEntries.filter((entry) => entry.boEnabled)
@@ -759,7 +1462,7 @@ function App() {
   const [editingSetting, setEditingSetting] = useState<{ mode: 'edit' | 'copy'; id: number | null; originalType: SettingsSubmenuKey; originalSubType: string; currency: string; boEnabled: boolean } | null>(null)
   const [pendingSettingDelete, setPendingSettingDelete] = useState<{ id: number; name: string } | null>(null)
   const [settingsDeleteError, setSettingsDeleteError] = useState('')
-  const [settingsEditDraft, setSettingsEditDraft] = useState({ name: '', description: '', type: 'accounts' as SettingsSubmenuKey, subType: '' })
+  const [settingsEditDraft, setSettingsEditDraft] = useState({ name: '', description: '', type: 'accounts' as SettingsSubmenuKey, subType: '', currency: '' })
   const [settingsEditError, setSettingsEditError] = useState('')
   const settingsSavingRef = useRef(false)
   const dbGenerationRef = useRef(0)
@@ -826,11 +1529,11 @@ function App() {
   const effectiveNoteCurrency = newNoteCurrency || (!usesSettingCurrency ? referenceCurrency : '')
   const transactionCurrencies = [...new Set([
     effectiveNoteCurrency,
-    ...(['BUDGET', 'ASSET_ADJ'].includes(newNoteType) ? [] : [newNoteAccountCurrency]),
+    ...(['BUDGET', 'ASSET_ADJ', 'METER_INDEX'].includes(newNoteType) ? [] : [newNoteAccountCurrency]),
     currencyLabel(settingsMenuValues.basecurrency, ''),
     currencyLabel(settingsMenuValues.referencecurrency, ''),
   ].filter(Boolean))].join(',')
-  const ratesReady = Boolean(newNoteDate && effectiveNoteCurrency && currencyLabel(settingsMenuValues.basecurrency, '') &&
+  const ratesReady = !isMeterIndex && Boolean(newNoteDate && effectiveNoteCurrency && currencyLabel(settingsMenuValues.basecurrency, '') &&
     currencyLabel(settingsMenuValues.referencecurrency, '') && (newNoteType === 'BUDGET' || newNoteAccountCurrency))
   useEffect(() => {
     let cancelled = false
@@ -854,7 +1557,7 @@ function App() {
       if (!isCurrent()) return
       setConversionError('')
       setConversionLoading(false)
-      if (activeMenu !== 'new-note' || !newNoteType || ['BUDGET', 'ASSET_ADJ'].includes(newNoteType)) return
+      if (activeMenu !== 'new-note' || !newNoteType || ['BUDGET', 'ASSET_ADJ', 'METER_INDEX'].includes(newNoteType)) return
       if (editVersion !== accountValueEditRef.current) return
       if (!ratesReady) {
         setNewNoteAccountValue(newNoteValue === '0' ? '0' : '')
@@ -911,6 +1614,7 @@ function App() {
     if (mode === 'edit' && (!Number.isSafeInteger(id) || id <= 0)) return setTransactionActionError('Tranzactia nu are un ID valid.')
     if (!type) return setTransactionActionError(`Tipul "${get('trType')}" nu este suportat.`)
     if (mode === 'edit' && type.value === 'ASSET_ADJ') return setTransactionActionError('ASSET_ADJ nu este inca suportat la Edit.')
+    if (mode === 'edit' && type.value === 'METER_INDEX') return setTransactionActionError('Citirile vechi din transactions nu pot fi editate ca meter readings.')
     const parsedDate = parseDateValue(get('trDate'))
     const date = parsedDate ? new Date(parsedDate.getTime() - parsedDate.getTimezoneOffset() * 60_000).toISOString().slice(0, 10) : getLocalDateInputValue()
     const isBudget = type.value === 'BUDGET'
@@ -922,7 +1626,7 @@ function App() {
     setNewNoteSetting(get('trDestination'))
     setNewNoteDate(date)
     setNewNoteValue(abs('trValue_Dest'))
-    setNewNoteCurrency(get('trCurrency_Dest').trim().toUpperCase())
+    setNewNoteCurrency(type.value === 'METER_INDEX' ? get('trCurrency_Dest').trim() : get('trCurrency_Dest').trim().toUpperCase())
     setNewNoteAccount(isBudget ? '' : get('trSource'))
     setNewNoteAccountValue(isBudget ? '0' : abs('trValue'))
     setNewNoteAccountCurrency(isBudget ? '' : get('trCurrency').trim().toUpperCase())
@@ -979,21 +1683,30 @@ function App() {
     if (!newNoteSetting) return fail('Alege valoarea din prima lista.')
     if (!newNoteDate) return fail('Alege data.')
     const isBudget = noteType.value === 'BUDGET'
+    const isMeter = noteType.value === 'METER_INDEX'
     const value1 = parseAmount(newNoteValue)
-    if (value1 === null || value1 === 0) return fail('Introdu o valoare valida, diferita de 0.')
-    if (!effectiveNoteCurrency) return fail('Alege moneda.')
+    if (value1 === null || (isMeter ? value1 < 0 : value1 === 0)) {
+      return fail(isMeter ? 'Introdu un index valid, egal sau mai mare decat 0.' : 'Introdu o valoare valida, diferita de 0.')
+    }
+    if (isMeter && (!selectedNewNoteSetting || !Number.isSafeInteger(selectedNewNoteSetting.id) ||
+      selectedNewNoteSetting.id! <= 0 || !selectedNewNoteSetting.currency.trim())) {
+      return fail('Alege un meter valid cu unitate de masura.')
+    }
+    if (!isMeter && !effectiveNoteCurrency) return fail('Alege moneda.')
     const value2 = isBudget ? value1 : parseAmount(newNoteAccountValue)
-    if (!isBudget) {
+    if (!isBudget && !isMeter) {
       if (!newNoteAccount) return fail('Alege contul (My account).')
       if (value2 === null || value2 === 0) return fail('Introdu o valoare valida pentru contul meu.')
       if (!newNoteAccountCurrency) return fail('Alege moneda contului.')
     }
-    if (value2 === null) return fail('Introdu o valoare valida pentru contul meu.')
+    if (!isMeter && value2 === null) return fail('Introdu o valoare valida pentru contul meu.')
     const currency2 = isBudget ? effectiveNoteCurrency : newNoteAccountCurrency
     const baseCode = currencyLabel(settingsMenuValues.basecurrency, '')
     const refCode = currencyLabel(settingsMenuValues.referencecurrency, '')
     const dateMatch = newNoteDate.match(/^(\d{4})-(\d{2})-(\d{2})$/)
-    if (!baseCode || !refCode || !dateMatch) return fail('Lipsesc moneda de baza / de referinta sau data este invalida.')
+    if (!dateMatch || (!isMeter && (!baseCode || !refCode))) {
+      return fail(isMeter ? 'Data este invalida.' : 'Lipsesc moneda de baza / de referinta sau data este invalida.')
+    }
     const dateMs = new Date(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3])).getTime()
 
     const generation = dbGenerationRef.current
@@ -1001,16 +1714,26 @@ function App() {
     setIsNoteSaving(true)
     setNoteMessage(null)
     try {
+      if (isMeter) {
+        await addMeterReading({
+          meter_id: String(selectedNewNoteSetting!.id),
+          reading_date: String(dateMs),
+          meter_index: serializeAmount(value1),
+          note: newNoteDescription,
+        })
+        setNoteMessage({ kind: 'ok', text: 'Citirea meterului a fost salvata.' })
+        return
+      }
+      const num = serializeAmount
       const convert = async (amount: number, currency: string, target: string) =>
         amount * (await currencyMultiplier(cache, 'remote', generation, currency, target, newNoteDate, fixerKey, transactionCurrencies)).multiplier
       const [dest, source] = await Promise.all([
         Promise.all([convert(Math.abs(value1), effectiveNoteCurrency, baseCode), convert(Math.abs(value1), effectiveNoteCurrency, refCode)]),
-        Promise.all([convert(Math.abs(value2), currency2, baseCode), convert(Math.abs(value2), currency2, refCode)]),
+        Promise.all([convert(Math.abs(value2!), currency2, baseCode), convert(Math.abs(value2!), currency2, refCode)]),
       ])
       // Expense-like types: destination positive, source negative. Income-like: the opposite.
       const destSign = ['INCOME', 'RECEIVED_FROM', 'LOAN'].includes(noteType.value) ? -1 : 1
       const srcSign = -destSign
-      const num = serializeAmount
       const fields: Record<string, string> = {
         trDate: String(dateMs),
         trType: noteType.value,
@@ -1025,7 +1748,7 @@ function App() {
         trValueRef_Dest: num(dest[1], destSign),
         trCurrency_Dest: effectiveNoteCurrency,
         trSource: isBudget ? 'Not applicable' : newNoteAccount,
-        trValue: num(isBudget ? Math.abs(value1) : Math.abs(value2), srcSign),
+        trValue: num(isBudget ? Math.abs(value1) : Math.abs(value2!), srcSign),
         trValueBase: num(isBudget ? dest[0] : source[0], srcSign),
         trValueRef: num(isBudget ? dest[1] : source[1], srcSign),
         trCurrency: currency2,
@@ -1075,9 +1798,11 @@ function App() {
   const trDateIndex = getColumnIndex(transactionsColumns, 'trDate')
   const trTypeIndex = getColumnIndex(transactionsColumns, 'trType')
   const trSourceIndex = getColumnIndex(transactionsColumns, 'trSource')
+  const trEventIndex = getColumnIndex(transactionsColumns, 'trEvent')
   const trDestinationIndex = getColumnIndex(transactionsColumns, 'trDestination')
   const trDescriptionIndex = getColumnIndex(transactionsColumns, 'trDescription')
   const trValueIndex = getColumnIndex(transactionsColumns, 'trValue')
+  const trValueDestIndex = getColumnIndex(transactionsColumns, 'trValue_Dest')
   const trValueBaseIndex = getColumnIndex(transactionsColumns, 'trValueBase')
   const trValueRefIndex = getColumnIndex(transactionsColumns, 'trValueRef')
   const trCurrencyIndex = getColumnIndex(transactionsColumns, 'trCurrency')
@@ -1085,11 +1810,15 @@ function App() {
   const transactionDisplayRows = transactionsRows.map((row) => {
     const dateValue = trDateIndex >= 0 ? formatTrDateValue(row[trDateIndex] ?? '') : ''
     const typeValue = trTypeIndex >= 0 ? row[trTypeIndex] ?? '' : ''
-    const accountValue = trSourceIndex >= 0 ? row[trSourceIndex] ?? '' : ''
+    const isMeterRow = typeValue === 'METER_INDEX'
+    const accountValue = isMeterRow ? '' : trSourceIndex >= 0 ? row[trSourceIndex] ?? '' : ''
+    const eventValue = isMeterRow ? '' : trEventIndex >= 0 ? row[trEventIndex] ?? '' : ''
     const forValue = trDestinationIndex >= 0 ? row[trDestinationIndex] ?? '' : ''
     const descriptionValue = trDescriptionIndex >= 0 ? row[trDescriptionIndex] ?? '' : ''
-    const valuePart = trValueIndex >= 0 ? row[trValueIndex] ?? '' : ''
-    const currencyPart = (trCurrencyIndex >= 0 ? row[trCurrencyIndex] ?? '' : '') ||
+    const valuePart = isMeterRow
+      ? trValueDestIndex >= 0 ? row[trValueDestIndex] ?? '' : ''
+      : trValueIndex >= 0 ? row[trValueIndex] ?? '' : ''
+    const currencyPart = (isMeterRow ? '' : trCurrencyIndex >= 0 ? row[trCurrencyIndex] ?? '' : '') ||
       (trCurrencyDestIndex >= 0 ? row[trCurrencyDestIndex] ?? '' : '')
     const baseCurrency = currencyLabel(settingsMenuValues.basecurrency, '').toUpperCase()
     const referenceCurrency = currencyLabel(settingsMenuValues.referencecurrency, '').toUpperCase()
@@ -1098,10 +1827,10 @@ function App() {
       return Number.isFinite(amount) ? TRANSACTION_AMOUNT_FORMATTER.format(amount) : raw
     }
     const combinedValue = [valuePart.trim() ? formatAmount(valuePart) : '', currencyPart].filter(Boolean).join(' ')
-    const secondaryValues = [
+    const secondaryValues = (isMeterRow ? [] : [
       { raw: trValueBaseIndex >= 0 ? row[trValueBaseIndex] ?? '' : '', currency: baseCurrency },
       { raw: trValueRefIndex >= 0 ? row[trValueRefIndex] ?? '' : '', currency: referenceCurrency },
-    ]
+    ])
       .filter(({ raw, currency }) => raw.trim() && currency && currency !== currencyPart.toUpperCase())
       .filter((entry, index, entries) => entries.findIndex((other) => other.currency === entry.currency) === index)
       .map(({ raw, currency }) => `${formatAmount(raw)} ${currency}`)
@@ -1114,6 +1843,7 @@ function App() {
       type: typeValue,
       typeInitials: getTypeInitials(typeValue),
       account: accountValue,
+      event: eventValue,
       for: forValue,
       description: descriptionValue,
       value: combinedValue,
@@ -2005,7 +2735,7 @@ function App() {
       setSettingsSaveError('Edit este disponibil doar pentru setari remote cu ID unic valid.')
       return
     }
-    setSettingsEditDraft({ name: entry.name, description: entry.description, type: currentType, subType: entry.subType })
+    setSettingsEditDraft({ name: entry.name, description: entry.description, type: currentType, subType: entry.subType, currency: entry.currency })
     setEditingSetting({ mode, id: mode === 'edit' ? entry.id! : null, originalType: currentType, originalSubType: entry.subType, currency: entry.currency, boEnabled: entry.boEnabled })
   }
 
@@ -2060,6 +2790,10 @@ function App() {
       setSettingsEditError('Name nu poate fi gol.')
       return
     }
+    if (settingsEditDraft.type === 'meters' && !settingsEditDraft.currency.trim()) {
+      setSettingsEditError('Unitatea de masura nu poate fi goala.')
+      return
+    }
     const idMatches = editingSetting.mode === 'edit'
       ? Object.values(settingsMenuValues).flat().filter((entry) => entry.id === editingSetting.id)
       : []
@@ -2085,6 +2819,7 @@ function App() {
         accounts: 'accounts',
         partner_accounts: 'partner_accounts',
         categories: 'categories',
+        meters: 'meters',
         events: 'events',
         incomes: 'incomes',
         currencies: 'currencies',
@@ -2101,13 +2836,14 @@ function App() {
         Description: settingsEditDraft.description.trim(),
         Type: typeValue,
         subType,
+        ...(settingsEditDraft.type === 'meters' ? { Currency: settingsEditDraft.currency.trim() } : {}),
       }
       if (editingSetting.mode === 'edit') {
         await updateSettingDetails(editingSetting.id!, editableFields)
       } else {
         await addSetting({
           ...editableFields,
-          Currency: editingSetting.currency,
+          Currency: settingsEditDraft.type === 'meters' ? settingsEditDraft.currency.trim() : editingSetting.currency,
           boEnabled: editingSetting.boEnabled ? '1' : '0',
         })
         if (generation === dbGenerationRef.current) {
@@ -2128,6 +2864,9 @@ function App() {
           name,
           description: settingsEditDraft.description.trim(),
           subType,
+          currency: editingSetting.mode === 'edit' && settingsEditDraft.type === 'meters'
+            ? settingsEditDraft.currency.trim()
+            : idMatches[0].currency,
         }
         setSettingsMenuValues((previousValues) => {
           const nextValues = { ...previousValues }
@@ -2288,6 +3027,40 @@ function App() {
 
               <button
                 onClick={() => {
+                  setActiveMenu('expenses')
+                  setIsCommandsOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: activeMenu === 'expenses' ? '#e8f0ff' : 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {MENU_TITLES.expenses}
+              </button>
+
+              <button
+                onClick={() => {
+                  setActiveMenu('meters')
+                  setIsCommandsOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: activeMenu === 'meters' ? '#e8f0ff' : 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {MENU_TITLES.meters}
+              </button>
+
+              <button
+                onClick={() => {
                   setActiveMenu('setari')
                   setIsCommandsOpen(false)
                 }}
@@ -2363,7 +3136,9 @@ function App() {
                   const nextType = NEW_NOTE_TYPES.find((type) => type.value === event.target.value)
                   setNewNoteType(event.target.value)
                   setNewNoteSetting('')
-                  setNewNoteCurrency(nextType && !['accounts', 'partner_accounts', 'incomes'].includes(nextType.settingsKey) ? referenceCurrency : '')
+                  setNewNoteCurrency(nextType?.settingsKey === 'meters'
+                    ? ''
+                    : nextType && !['accounts', 'partner_accounts', 'incomes'].includes(nextType.settingsKey) ? referenceCurrency : '')
                   setNewNoteAccount('')
                   setNewNoteAccountValue('0')
                   setNewNoteAccountCurrency('')
@@ -2405,10 +3180,14 @@ function App() {
                     aria-label='Select an option'
                     value={newNoteSetting}
                     onChange={(event) => {
-                      const nextSetting = newNoteSettingOptions.find((entry) => entry.name === event.target.value)
+                      const nextSetting = isMeterIndex
+                        ? newNoteSettingOptions.find((entry) => String(entry.id) === event.target.value)
+                        : newNoteSettingOptions.find((entry) => entry.name === event.target.value)
                       setNewNoteSetting(event.target.value)
                       if (usesSettingCurrency) {
-                        setNewNoteCurrency(nextSetting?.currency.trim().toUpperCase() ?? '')
+                        setNewNoteCurrency(selectedNewNoteType?.settingsKey === 'meters'
+                          ? nextSetting?.currency.trim() ?? ''
+                          : nextSetting?.currency.trim().toUpperCase() ?? '')
                       }
                     }}
                     style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
@@ -2416,51 +3195,61 @@ function App() {
                     <option value=''>
                       {newNoteSettingOptions.length > 0 ? 'Select...' : 'No enabled settings available'}
                     </option>
-                    {newNoteSetting && !newNoteSettingOptions.some((entry) => entry.name === newNoteSetting) && (
-                      <option value={newNoteSetting} disabled>{newNoteSetting}</option>
+                    {newNoteSetting && !newNoteSettingOptions.some((entry) => isMeterIndex
+                      ? String(entry.id) === newNoteSetting
+                      : entry.name === newNoteSetting) && (
+                      <option value={newNoteSetting} disabled>{selectedNewNoteSetting?.name ?? newNoteSetting}</option>
                     )}
                     {newNoteSettingOptions.map((entry) => (
-                      <option key={entry.id ?? entry.name} value={entry.name}>{entry.name}</option>
+                      <option key={entry.id ?? entry.name} value={isMeterIndex ? String(entry.id) : entry.name}>{entry.name}</option>
                     ))}
                   </select>
                 </label>
                 <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(100px, 0.7fr)', gap: '10px' }}>
                   <label style={{ display: 'grid', gap: '6px' }}>
                     <NoteAmountInput
-                      label='Note value'
+                      label={isMeterIndex ? 'Meter index' : 'Note value'}
                       value={newNoteValue}
                       onChange={(event) => setNewNoteValue(event.target.value)}
                     />
                   </label>
-                  <label style={{ display: 'grid', gap: '6px' }}>
-                    <select
-                      aria-label='Note currency'
-                      value={newNoteCurrency || (!usesSettingCurrency ? referenceCurrency : '')}
-                      onChange={(event) => setNewNoteCurrency(event.target.value)}
-                      style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
-                    >
-                      <option value=''>Select...</option>
-                      {newNoteCurrencyOptions.map((currency) => (
-                        <option key={currency} value={currency}>{currency}</option>
-                      ))}
-                    </select>
-                  </label>
+                  {isMeterIndex ? (
+                    <div aria-label='Meter unit' style={{ display: 'flex', alignItems: 'center', padding: '8px 10px', color: '#555' }}>
+                      {selectedNewNoteSetting?.currency || newNoteCurrency || 'Unit'}
+                    </div>
+                  ) : (
+                    <label style={{ display: 'grid', gap: '6px' }}>
+                      <select
+                        aria-label='Note currency'
+                        value={newNoteCurrency || (!usesSettingCurrency ? referenceCurrency : '')}
+                        onChange={(event) => setNewNoteCurrency(event.target.value)}
+                        style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
+                      >
+                        <option value=''>Select...</option>
+                        {newNoteCurrencyOptions.map((currency) => (
+                          <option key={currency} value={currency}>{currency}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                 </div>
-                <CurrencyConversionPreview
-                  amount={newNoteValue}
-                  day={newNoteDate}
-                  fixerKey={fixerKey}
-                  transactionCurrencies={transactionCurrencies}
-                  ready={ratesReady}
-                  currency={effectiveNoteCurrency}
-                  base={currencyLabel(settingsMenuValues.basecurrency, '')}
-                  reference={currencyLabel(settingsMenuValues.referencecurrency, '')}
-                  source={isRemoteSource ? 'remote' : selectedDbFile}
-                  cache={rateCacheRef}
-                  generation={dbGeneration}
-                  generationRef={dbGenerationRef}
-                />
-                {selectedNewNoteType.value !== 'BUDGET' && selectedNewNoteType.value !== 'ASSET_ADJ' && (
+                {!isMeterIndex && (
+                  <CurrencyConversionPreview
+                    amount={newNoteValue}
+                    day={newNoteDate}
+                    fixerKey={fixerKey}
+                    transactionCurrencies={transactionCurrencies}
+                    ready={ratesReady}
+                    currency={effectiveNoteCurrency}
+                    base={currencyLabel(settingsMenuValues.basecurrency, '')}
+                    reference={currencyLabel(settingsMenuValues.referencecurrency, '')}
+                    source={isRemoteSource ? 'remote' : selectedDbFile}
+                    cache={rateCacheRef}
+                    generation={dbGeneration}
+                    generationRef={dbGenerationRef}
+                  />
+                )}
+                {selectedNewNoteType.value !== 'BUDGET' && selectedNewNoteType.value !== 'ASSET_ADJ' && selectedNewNoteType.value !== 'METER_INDEX' && (
                   <>
                     <div
                       style={{
@@ -2570,21 +3359,25 @@ function App() {
                   onChange={(event) => setNewNoteDescription(event.target.value)}
                   style={{ boxSizing: 'border-box', width: '100%', padding: '8px 10px', resize: 'vertical' }}
                 />
-                <div style={{ fontSize: '13px', textAlign: 'left' }}>on the occasion of</div>
-                <select
-                  aria-label='Event'
-                  value={newNoteEvent}
-                  onChange={(event) => setNewNoteEvent(event.target.value)}
-                  style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
-                >
-                  <option value=''>No event</option>
-                  {newNoteEvent && !newNoteEventOptions.some((entry) => entry.name === newNoteEvent) && (
-                    <option value={newNoteEvent} disabled>{newNoteEvent}</option>
-                  )}
-                  {newNoteEventOptions.map((entry) => (
-                    <option key={entry.id ?? entry.name} value={entry.name}>{entry.name}</option>
-                  ))}
-                </select>
+                {!isMeterIndex && (
+                  <>
+                    <div style={{ fontSize: '13px', textAlign: 'left' }}>on the occasion of</div>
+                    <select
+                      aria-label='Event'
+                      value={newNoteEvent}
+                      onChange={(event) => setNewNoteEvent(event.target.value)}
+                      style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
+                    >
+                      <option value=''>No event</option>
+                      {newNoteEvent && !newNoteEventOptions.some((entry) => entry.name === newNoteEvent) && (
+                        <option value={newNoteEvent} disabled>{newNoteEvent}</option>
+                      )}
+                      {newNoteEventOptions.map((entry) => (
+                        <option key={entry.id ?? entry.name} value={entry.name}>{entry.name}</option>
+                      ))}
+                    </select>
+                  </>
+                )}
                     <button
                       type='button'
                       className='new-note-create'
@@ -2633,6 +3426,22 @@ function App() {
             />
             <LatestCurrenciesWidget isRemote={isRemoteSource} file={selectedDbFile} generation={dbGeneration} />
           </div>
+        )}
+        {activeMenu === 'expenses' && (
+          <ExpensesWidget
+            isRemote={isRemoteSource}
+            file={selectedDbFile}
+            generation={dbGeneration}
+            includeAssetExpenses={dashboardIncludeAssetExpenses}
+            eventNames={[...new Set([
+              ...availableTrEvents,
+              ...settingsMenuValues.events.filter((entry) => entry.boEnabled && entry.name).map((entry) => entry.name),
+            ])].sort((a, b) => a.localeCompare(b))}
+            currencies={currencies}
+          />
+        )}
+        {activeMenu === 'meters' && (
+          <MetersWidget isRemote={isRemoteSource} meters={settingsMenuValues.meters} />
         )}
         {activeMenu === 'comenzi' && (
           <div style={{ display: 'grid', gap: '12px' }}>
@@ -3181,10 +3990,10 @@ function App() {
                 </div>
 
                 <div className='finance-table-wrap finance-desktop-table' style={{ overflowX: 'auto' }}>
-                <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '640px', width: '100%' }}>
+                <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '900px', width: '100%' }}>
                   <thead>
                     <tr>
-                      {TRANSACTION_TABLE_HEADERS.map((columnName) => (
+                      {TRANSACTION_DESKTOP_HEADERS.map((columnName) => (
                         <th
                           key={columnName}
                           className='finance-table-th'
@@ -3235,19 +4044,19 @@ function App() {
                   <tbody>
                     {transactionDisplayRows.map((row, rowIndex) => (
                       <tr key={`txn-${rowIndex}`} className='finance-table-row'>
-                        {[row.date, row.type, row.for, row.description, row.value].map((cellValue, cellIndex) => (
+                        {[row.date, row.type, row.account, row.for, row.event, row.description, row.value].map((cellValue, cellIndex) => (
                           <td
                             key={`txn-${rowIndex}-${cellIndex}`}
                             className='finance-table-td'
-                            data-label={TRANSACTION_TABLE_HEADERS[cellIndex]}
+                            data-label={TRANSACTION_DESKTOP_HEADERS[cellIndex]}
                             style={{
                               borderBottom: '1px solid #f0f0f0',
                               padding: '8px',
                               whiteSpace: 'nowrap',
-                              textAlign: cellIndex === 4 ? 'right' : 'left',
+                              textAlign: cellIndex === 6 ? 'right' : 'left',
                             }}
                           >
-                            {cellIndex === 4 ? (
+                            {cellIndex === 6 ? (
                               <>
                                 <div>{cellValue}</div>
                                 {row.secondaryValue && <div className='finance-secondary-value'>{row.secondaryValue}</div>}
@@ -3550,14 +4359,41 @@ function App() {
               </label>
               <label>
                 <span>Type</span>
-                <select value={settingsEditDraft.type} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, type: event.target.value as SettingsSubmenuKey, subType: '' }))}>
+                <select value={settingsEditDraft.type} onChange={(event) => setSettingsEditDraft((draft) => {
+                  const type = event.target.value as SettingsSubmenuKey
+                  return { ...draft, type, subType: '', currency: type === 'meters' && draft.type !== 'meters' ? '' : draft.currency }
+                })}>
                   {SETTINGS_SUBMENUS.map((submenu) => <option key={submenu.key} value={submenu.key}>{submenu.label}</option>)}
                 </select>
               </label>
+              {settingsEditDraft.type === 'meters' && (
+                <label>
+                  <span>Unit of measure (Currency)</span>
+                  <input
+                    value={settingsEditDraft.currency}
+                    onChange={(event) => setSettingsEditDraft((draft) => {
+                      const currency = event.target.value
+                      const subType = currency
+                        ? meterSubtypeFromCurrency(currency, draft.subType) ?? draft.subType
+                        : ''
+                      return { ...draft, currency, subType }
+                    })}
+                    placeholder='m³, kWh, km'
+                    required
+                  />
+                </label>
+              )}
               <label>
                 <span>subType</span>
                 {SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type] ? (
-                  <select value={settingsEditDraft.subType} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, subType: event.target.value }))}>
+                  <select value={settingsEditDraft.subType} onChange={(event) => setSettingsEditDraft((draft) => {
+                    const subType = event.target.value
+                    return {
+                      ...draft,
+                      subType,
+                      currency: draft.type === 'meters' ? METER_CURRENCY_BY_SUBTYPE[subType] ?? '' : draft.currency,
+                    }
+                  })}>
                     <option value=''>Select subtype...</option>
                     {settingsEditDraft.subType && !SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type]?.includes(settingsEditDraft.subType) && <option value={settingsEditDraft.subType}>{settingsEditDraft.subType}</option>}
                     {SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type]?.map((subType) => <option key={subType} value={subType}>{subType}</option>)}
