@@ -60,6 +60,8 @@ export type GetItemsRequest = {
   limit?: number
   /** Column(s) to aggregate over the full filtered result. */
   sumBy?: string | string[]
+  /** Group results by this column before returning them. */
+  groupBy?: string
 }
 
 /** One page of results + server-side metadata (when the API provides it). */
@@ -126,6 +128,7 @@ const SETTINGS_TYPES = [
   'accounts',
   'partner_accounts',
   'categories',
+  'meters',
   'events',
   'incomes',
   'currencies',
@@ -180,6 +183,10 @@ export async function getItemsPage(request: GetItemsRequest, apiUrl: string = DB
 
   if (request.sumBy) {
     body.sumBy = request.sumBy
+  }
+
+  if (request.groupBy) {
+    body.groupBy = request.groupBy
   }
 
   const response = await fetch(apiUrl, {
@@ -272,20 +279,21 @@ function getField(row: ApiRow, ...names: string[]): unknown {
   return matchingKey ? row[matchingKey] : undefined
 }
 
-/** Read all currency pages so mixed date formats cannot distort the latest five. */
+/** Fetch a bounded set of the newest currency rows for the dashboard widget. */
 export async function getLatestRemoteCurrencyRows(): Promise<LatestCurrencyRow[]> {
-  const rows: Array<{ date: unknown; referenceCurrency: unknown; currency: unknown; value: unknown }> = []
-  for (let page = 1; page <= 100; page += 1) {
-    const result = await getDashboardItemsPage({ table: 'currencies', orderBy: 'Date', orderDir: 'DESC', page, limit: DB_API_MAX_LIMIT })
-    rows.push(...result.rows.map((row) => ({
-      date: getField(row, 'Date'), referenceCurrency: getField(row, 'refCurrency'),
-      currency: getField(row, 'Currency'), value: getField(row, 'Value'),
-    })))
-    if (result.totalPages !== undefined ? page >= result.totalPages : result.rows.length < DB_API_MAX_LIMIT) {
-      return selectLatestCurrencyRows(rows)
-    }
-  }
-  throw new Error('Prea multe cursuri pentru a afisa ultimele cinci in siguranta.')
+  const result = await getDashboardItemsPage({
+    table: 'currencies',
+    orderBy: 'Date',
+    orderDir: 'DESC',
+    page: 1,
+    limit: 10,
+  })
+  return selectLatestCurrencyRows(result.rows.map((row) => ({
+    date: getField(row, 'Date'),
+    referenceCurrency: getField(row, 'refCurrency'),
+    currency: getField(row, 'Currency'),
+    value: getField(row, 'Value'),
+  })))
 }
 
 const pendingCurrencyRates = new Map<string, Promise<CurrencyRate>>()
@@ -537,6 +545,43 @@ async function getAllItems(request: Omit<GetItemsRequest, 'page' | 'limit'>): Pr
   return allRows
 }
 
+export type MeterReading = {
+  id: number
+  meter_id: number
+  reading_date: number
+  meter_index: number
+  note: string
+}
+
+export async function getMeterReadings(meterId: number): Promise<MeterReading[]> {
+  if (!Number.isSafeInteger(meterId) || meterId <= 0) throw new Error('Meterul nu are un ID valid.')
+  const rows = await getAllItems({
+    table: 'meter_readings',
+    filters: { meter_id: String(meterId) },
+    orderBy: 'reading_date',
+    orderDir: 'DESC',
+  })
+  return rows.map((row) => {
+    const id = toOptionalNumber(getField(row, 'id'))
+    const rowMeterId = toOptionalNumber(getField(row, 'meter_id'))
+    const readingDate = toOptionalNumber(getField(row, 'reading_date'))
+    const meterIndex = toOptionalNumber(getField(row, 'meter_index'))
+    if (!Number.isSafeInteger(id) || !id || !Number.isSafeInteger(rowMeterId) || rowMeterId !== meterId ||
+      !Number.isSafeInteger(readingDate) || !readingDate || meterIndex === undefined || meterIndex < 0) {
+      throw new Error('Tabela meter_readings contine o citire invalida.')
+    }
+    return {
+      id,
+      meter_id: rowMeterId,
+      reading_date: readingDate,
+      meter_index: meterIndex,
+      note: toText(getField(row, 'note')),
+    }
+  }).sort((left, right) =>
+    right.reading_date - left.reading_date || right.id - left.id,
+  )
+}
+
 async function loadRemoteSettings(): Promise<SettingsMenuValues> {
   if (cache.settings) {
     return cache.settings
@@ -548,13 +593,14 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
   } catch (error) {
     // Don't block transactions if settings fail; not cached -> retried on the next request.
     console.warn('db-api: incarcarea settings a esuat, continui fara setari.', error)
-    return { accounts: [], partner_accounts: [], categories: [], events: [], incomes: [], currencies: [], basecurrency: [], referencecurrency: [], fix: [], 'dashboard preferences': [], 'advisor preferences': [], fixerio_key: [] }
+    return { accounts: [], partner_accounts: [], categories: [], meters: [], events: [], incomes: [], currencies: [], basecurrency: [], referencecurrency: [], fix: [], 'dashboard preferences': [], 'advisor preferences': [], fixerio_key: [] }
   }
 
   const grouped: SettingsMenuValues = {
     accounts: [],
     partner_accounts: [],
     categories: [],
+    meters: [],
     events: [],
     incomes: [],
     currencies: [],
@@ -603,6 +649,50 @@ export function addTransaction(fields: Record<string, string>): Promise<void> {
   return writeTransaction({ action: 'addItem', table: 'transactions', fields }, 'Nota nu a fost salvata')
 }
 
+export type MeterReadingFields = {
+  meter_id: string
+  reading_date: string
+  meter_index: string
+  note: string
+}
+
+function validateMeterReadingFields(fields: MeterReadingFields): void {
+  const meterId = Number(fields.meter_id)
+  const readingDate = Number(fields.reading_date)
+  const meterIndex = Number(fields.meter_index)
+  if (!Number.isSafeInteger(meterId) || meterId <= 0) throw new Error('Meterul nu are un ID valid.')
+  if (!Number.isSafeInteger(readingDate) || readingDate <= 0) throw new Error('Data citirii nu este valida.')
+  if (!Number.isFinite(meterIndex) || meterIndex < 0) throw new Error('Indexul meterului nu este valid.')
+}
+
+export function addMeterReading(fields: MeterReadingFields): Promise<void> {
+  validateMeterReadingFields(fields)
+  return writeTransaction(
+    { action: 'addItem', table: 'meter_readings', fields },
+    'Citirea meterului nu a fost salvata',
+    false,
+  )
+}
+
+export async function updateMeterReading(id: number, fields: MeterReadingFields): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Citirea meterului nu are un ID valid.')
+  validateMeterReadingFields(fields)
+  await writeTransaction(
+    { action: 'updateItem', table: 'meter_readings', id, fields },
+    'Citirea meterului nu a fost actualizata',
+    false,
+  )
+}
+
+export async function deleteMeterReading(id: number): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Citirea meterului nu are un ID valid.')
+  await writeTransaction(
+    { action: 'deleteItem', table: 'meter_readings', id },
+    'Citirea meterului nu a fost stearsa',
+    false,
+  )
+}
+
 /** Updates one row of `transactions` by id; the server must explicitly confirm success. */
 export async function updateTransaction(id: number, fields: Record<string, string>): Promise<void> {
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Tranzactia nu are un ID valid.')
@@ -615,10 +705,12 @@ export async function deleteTransaction(id: number): Promise<void> {
   await writeTransaction({ action: 'deleteItem', table: 'transactions', id }, 'Tranzactia nu a fost stearsa')
 }
 
-async function writeTransaction(body: Record<string, unknown>, failMessage: string): Promise<void> {
+async function writeTransaction(body: Record<string, unknown>, failMessage: string, invalidateFinancialCaches = true): Promise<void> {
   // An ambiguous write response may still mean the server changed data.
-  clearDashboardCache()
-  cache.transactionsByRequest.clear()
+  if (invalidateFinancialCaches) {
+    clearDashboardCache()
+    cache.transactionsByRequest.clear()
+  }
   try {
     const response = await fetch(DB_API_URL, {
       method: 'POST',
@@ -639,11 +731,12 @@ async function writeTransaction(body: Record<string, unknown>, failMessage: stri
       const detail = reason ? String(reason) : text.trim().slice(0, 300)
       throw new Error(`${failMessage}${!response.ok ? ` (HTTP ${response.status})` : ''}${detail ? `: ${detail}` : '.'}`)
     }
-    // Cached transaction pages are now stale.
-    cache.transactionsByRequest.clear()
+    if (invalidateFinancialCaches) cache.transactionsByRequest.clear()
   } finally {
-    cache.transactionsByRequest.clear()
-    clearDashboardCache()
+    if (invalidateFinancialCaches) {
+      cache.transactionsByRequest.clear()
+      clearDashboardCache()
+    }
   }
 }
 
@@ -686,6 +779,7 @@ export type EditableSettingFields = {
   Description: string
   Type: string
   subType: string
+  Currency?: string
 }
 
 export type NewSettingFields = EditableSettingFields & {
@@ -794,6 +888,7 @@ export async function updateSettingDetails(id: number, fields: EditableSettingFi
         name: fields.Name.trim(),
         description: fields.Description.trim(),
         subType: fields.subType.trim(),
+        currency: fields.Currency?.trim() ?? previousEntry.currency,
       }
       for (const settingType of SETTINGS_TYPES) {
         settingsAtRequest[settingType] = settingsAtRequest[settingType].filter((entry) => entry.id !== id)
@@ -822,6 +917,7 @@ function normalizeRequest(request: GetItemsRequest): GetItemsRequest {
     page: request.page,
     limit: request.limit,
     sumBy: request.sumBy,
+    groupBy: request.groupBy,
   }
 }
 
@@ -928,29 +1024,29 @@ const MONTHLY_TYPES: Array<{ key: MonthlyTotalsKey; trType: string }> = [
 
 /** Sums trValueBase / trValueRef per trType for a date interval (server-side, whole interval). */
 async function getPeriodTotals(start: Date, end: Date, includeAssetExpenses: boolean): Promise<MonthlyTotals> {
-  const startDate = String(start.getTime())
-  const endDate = String(end.getTime())
-  const pages = await Promise.all(
-    MONTHLY_TYPES.map(({ trType }) =>
-      getDashboardItemsPage({
-        table: 'transactions',
-        // Include Asset Expenses checked -> no boRemindMe filter; unchecked -> only boRemindMe = '0'.
-        filters: includeAssetExpenses ? { trType } : { trType, boRemindMe: '0' },
-        startDate,
-        endDate,
-        page: 1,
-        limit: 1,
-        sumBy: ['trValueBase', 'trValueRef'],
-      }),
-    ),
-  )
-  const totals = {} as MonthlyTotals
-  MONTHLY_TYPES.forEach(({ key }, index) => {
-    totals[key] = {
-      base: pages[index].sumTotals?.trValueBase ?? 0,
-      ref: pages[index].sumTotals?.trValueRef ?? 0,
-    }
+  const filters = includeAssetExpenses ? undefined : { boRemindMe: '0' }
+  const result = await getDashboardItemsPage({
+    table: 'transactions',
+    filters,
+    startDate: String(start.getTime()),
+    endDate: String(end.getTime()),
+    groupBy: 'trType',
+    sumBy: ['trValueBase', 'trValueRef'],
   })
+  const totals: MonthlyTotals = {
+    income: { base: 0, ref: 0 },
+    expense: { base: 0, ref: 0 },
+    budget: { base: 0, ref: 0 },
+  }
+  for (const row of result.rows) {
+    const type = toText(getField(row, 'trType')).trim().toUpperCase()
+    const monthlyType = MONTHLY_TYPES.find((item) => item.trType === type)
+    if (!monthlyType) continue
+    totals[monthlyType.key] = {
+      base: toNumber(getField(row, 'sum_trValueBase', 'trValueBase')),
+      ref: toNumber(getField(row, 'sum_trValueRef', 'trValueRef')),
+    }
+  }
   return totals
 }
 export function getMonthlyTotals(year: number, monthIndex: number, includeAssetExpenses = false): Promise<MonthlyTotals> {
@@ -965,18 +1061,68 @@ export type AccountTotal = { name: string; base: number; ref: number }
 
 /** Sums trValueBase / trValueRef of all transactions where trSource = account (server-side, per account). */
 export async function getAccountTotals(accountNames: string[]): Promise<AccountTotal[]> {
-  return Promise.all(
-    accountNames.map(async (name) => {
-      const page = await getDashboardItemsPage({
-        table: 'transactions',
-        filters: { trSource: name },
-        page: 1,
-        limit: 1,
-        sumBy: ['trValueBase', 'trValueRef'],
-      })
-      return { name, base: page.sumTotals?.trValueBase ?? 0, ref: page.sumTotals?.trValueRef ?? 0 }
-    }),
-  )
+  if (accountNames.length === 0) return []
+  const result = await getDashboardItemsPage({
+    table: 'transactions',
+    groupBy: 'trSource',
+    sumBy: ['trValueBase', 'trValueRef'],
+  })
+  const totals = new Map(accountNames.map((name) => [name, { name, base: 0, ref: 0 }]))
+  for (const row of result.rows) {
+    const name = toText(getField(row, 'trSource')).trim()
+    const total = totals.get(name)
+    if (!total) continue
+    total.base = toNumber(getField(row, 'sum_trValueBase', 'trValueBase'))
+    total.ref = toNumber(getField(row, 'sum_trValueRef', 'trValueRef'))
+  }
+  return [...totals.values()]
+}
+
+export type ExpenseDestinationTotal = {
+  name: string
+  expenseBase: number
+  expenseRef: number
+  budgetBase: number
+  budgetRef: number
+}
+
+/** Requests server-side EXPENSE and BUDGET sums grouped by trDestination. */
+export async function getExpenseDestinationTotals(
+  includeAssetExpenses = false,
+  fromDate?: string,
+  toDate?: string,
+  eventFilter?: string,
+): Promise<ExpenseDestinationTotal[]> {
+  const startDate = dayToEpochMs(fromDate, 'start')
+  const endDate = fromDate ? dayToEpochMs(toDate, 'end') : undefined
+  const loadType = (trType: 'EXPENSE' | 'BUDGET') => {
+    const filters: Record<string, string> = { trType }
+    if (!includeAssetExpenses) filters.boRemindMe = '0'
+    if (eventFilter?.trim()) filters.trEvent = eventFilter.trim()
+    return getDashboardItemsPage({
+      table: 'transactions',
+      filters,
+      groupBy: 'trDestination',
+      sumBy: ['trValueBase_Dest', 'trValueRef_Dest'],
+      startDate,
+      endDate,
+    })
+  }
+  const [expenses, budgets] = await Promise.all([loadType('EXPENSE'), loadType('BUDGET')])
+  const totals = new Map<string, ExpenseDestinationTotal>()
+
+  for (const [rows, type] of [[expenses.rows, 'expense'], [budgets.rows, 'budget']] as const) {
+    for (const row of rows) {
+      const name = toText(getField(row, 'trDestination')).trim()
+      if (!name) continue
+      const total = totals.get(name) ?? { name, expenseBase: 0, expenseRef: 0, budgetBase: 0, budgetRef: 0 }
+      total[`${type}Base`] = toNumber(getField(row, 'sum_trValueBase_Dest', 'sum_trValueBase', 'trValueBase_Dest', 'trValueBase'))
+      total[`${type}Ref`] = toNumber(getField(row, 'sum_trValueRef_Dest', 'sum_trValueRef', 'trValueRef_Dest', 'trValueRef'))
+      totals.set(name, total)
+    }
+  }
+
+  return [...totals.values()]
 }
 
 // ---------- public entry point (same shape as inspectLocalSqlite) ----------

@@ -25,23 +25,226 @@ after(async () => { await server?.close() })
 test('deduplicates in-flight and repeated account and period requests', async () => {
   const calls = []
   globalThis.fetch = async (_url, options) => {
-    calls.push(JSON.parse(options.body))
+    const body = JSON.parse(options.body)
+    calls.push(body)
     await new Promise((resolve) => setTimeout(resolve, 5))
-    return json({ ok: true, data: [{}], summary: { totals: { trValueBase: 12, trValueRef: 3 } } })
+    return json({
+      ok: true,
+      data: body.groupBy === 'trType'
+        ? [
+          { trType: 'INCOME', sum_trValueBase: 120, sum_trValueRef: 30 },
+          { trType: 'EXPENSE', sum_trValueBase: -12, sum_trValueRef: -3 },
+          { trType: 'BUDGET', sum_trValueBase: -15, sum_trValueRef: -4 },
+        ]
+        : body.groupBy === 'trSource'
+          ? [
+            { trSource: 'A', sum_trValueBase: 12, sum_trValueRef: 3 },
+            { trSource: 'B', sum_trValueBase: -8, sum_trValueRef: -2 },
+          ]
+          : [{}],
+      summary: { totals: { trValueBase: 12, trValueRef: 3 } },
+    })
   }
   const [accounts, sameAccounts, monthly, sameMonth] = await Promise.all([
     api.getAccountTotals(['A', 'B']), api.getAccountTotals(['A', 'B']),
     api.getMonthlyTotals(2026, 11), api.getMonthlyTotals(2026, 11),
   ])
-  assert.equal(calls.length, 5)
-  assert.deepEqual(accounts, [{ name: 'A', base: 12, ref: 3 }, { name: 'B', base: 12, ref: 3 }])
+  assert.equal(calls.length, 2)
+  assert.deepEqual(accounts, [{ name: 'A', base: 12, ref: 3 }, { name: 'B', base: -8, ref: -2 }])
   assert.deepEqual(sameAccounts, accounts)
+  assert.deepEqual(monthly, {
+    income: { base: 120, ref: 30 },
+    expense: { base: -12, ref: -3 },
+    budget: { base: -15, ref: -4 },
+  })
   assert.deepEqual(sameMonth, monthly)
   await api.getAccountTotals(['A', 'B'])
   await api.getMonthlyTotals(2026, 11)
-  assert.equal(calls.length, 5)
-  assert.equal(calls.filter((call) => call.filters.trSource).length, 2)
-  assert.equal(calls.filter((call) => call.filters.trType).length, 3)
+  assert.equal(calls.length, 2)
+  const accountRequest = calls.find((call) => call.groupBy === 'trSource')
+  assert.ok(accountRequest)
+  assert.deepEqual(accountRequest.sumBy, ['trValueBase', 'trValueRef'])
+  assert.equal('page' in accountRequest, false)
+  assert.equal('limit' in accountRequest, false)
+  const groupedRequest = calls.find((call) => call.groupBy === 'trType')
+  assert.ok(groupedRequest)
+  assert.deepEqual(groupedRequest.sumBy, ['trValueBase', 'trValueRef'])
+  assert.equal('page' in groupedRequest, false)
+  assert.equal('limit' in groupedRequest, false)
+  assert.deepEqual(groupedRequest.filters, { boRemindMe: '0' })
+})
+
+test('does not request grouped account totals when there are no enabled accounts', async () => {
+  let calls = 0
+  globalThis.fetch = async () => { calls++; return json({ ok: true, data: [] }) }
+  assert.deepEqual(await api.getAccountTotals([]), [])
+  assert.equal(calls, 0)
+})
+
+test('creates a meter setting with its unit stored in Currency', async () => {
+  let request
+  globalThis.fetch = async (_url, options) => {
+    request = JSON.parse(options.body)
+    return json({ ok: true })
+  }
+  await api.addSetting({
+    Name: 'Electricity',
+    Description: '',
+    Type: 'meters',
+    subType: '',
+    Currency: 'kWh',
+    boEnabled: '1',
+  })
+  assert.equal(request.fields.Type, 'meters')
+  assert.equal(request.fields.Currency, 'kWh')
+})
+
+test('stores meter readings in meter_readings without invalidating finance data', async () => {
+  let request
+  globalThis.fetch = async (_url, options) => {
+    request = JSON.parse(options.body)
+    return json({ ok: true })
+  }
+  await api.addMeterReading({
+    meter_id: '42',
+    reading_date: '1797724800000',
+    meter_index: '1234.5',
+    note: 'Morning reading',
+  })
+  assert.equal(request.table, 'meter_readings')
+  assert.deepEqual(request.fields, {
+    meter_id: '42',
+    reading_date: '1797724800000',
+    meter_index: '1234.5',
+    note: 'Morning reading',
+  })
+})
+
+test('loads meter readings by meter id in newest-first order', async () => {
+  let request
+  globalThis.fetch = async (_url, options) => {
+    request = JSON.parse(options.body)
+    return json({
+      ok: true,
+      data: [{
+        id: 7,
+        meter_id: 42,
+        reading_date: 1797638400000,
+        meter_index: 1230,
+        note: 'Previous reading',
+      }, {
+        id: 8,
+        meter_id: 42,
+        reading_date: 1797724800000,
+        meter_index: 1234.5,
+        note: 'Morning reading',
+      }],
+    })
+  }
+  assert.deepEqual(await api.getMeterReadings(42), [{
+    id: 8,
+    meter_id: 42,
+    reading_date: 1797724800000,
+    meter_index: 1234.5,
+    note: 'Morning reading',
+  }, {
+    id: 7,
+    meter_id: 42,
+    reading_date: 1797638400000,
+    meter_index: 1230,
+    note: 'Previous reading',
+  }])
+  assert.equal(request.table, 'meter_readings')
+  assert.deepEqual(request.filters, { meter_id: '42' })
+  assert.equal(request.orderBy, 'reading_date')
+  assert.equal(request.orderDir, 'DESC')
+})
+
+test('updates and deletes a meter reading in meter_readings', async () => {
+  const requests = []
+  globalThis.fetch = async (_url, options) => {
+    requests.push(JSON.parse(options.body))
+    return json({ ok: true })
+  }
+  const fields = {
+    meter_id: '42',
+    reading_date: '1797724800000',
+    meter_index: '1235',
+    note: 'Corrected reading',
+  }
+  await api.updateMeterReading(8, fields)
+  await api.deleteMeterReading(8)
+  assert.deepEqual(requests, [
+    { action: 'updateItem', table: 'meter_readings', id: 8, fields },
+    { action: 'deleteItem', table: 'meter_readings', id: 8 },
+  ])
+})
+
+test('requests expense totals grouped by destination from the server', async () => {
+  const calls = []
+  globalThis.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body)
+    calls.push(body)
+    const data = body.filters.trType === 'EXPENSE'
+      ? [{
+        trDestination: "Baby's",
+        rowCount: 5,
+        sum_trValueBase: -1587.2532881468526,
+        sum_trValueRef: -334.02322556553804,
+      }]
+      : [{
+        trDestination: "Baby's",
+        rowCount: 2,
+        sum_trValueBase: -500,
+        sum_trValueRef: -100,
+      }, {
+        trDestination: 'Food_raw',
+        rowCount: 1,
+        sum_trValueBase: -250,
+        sum_trValueRef: -50,
+      }]
+    return json({
+      ok: true,
+      data,
+    })
+  }
+
+  assert.deepEqual(await api.getExpenseDestinationTotals(), [
+    { name: "Baby's", expenseBase: -1587.2532881468526, expenseRef: -334.02322556553804, budgetBase: -500, budgetRef: -100 },
+    { name: 'Food_raw', expenseBase: 0, expenseRef: 0, budgetBase: -250, budgetRef: -50 },
+  ])
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls.map((call) => call.filters.trType).sort(), ['BUDGET', 'EXPENSE'])
+  assert.ok(calls.every((call) => call.filters.boRemindMe === '0' && call.groupBy === 'trDestination'))
+  assert.ok(calls.every((call) => JSON.stringify(call.sumBy) === JSON.stringify(['trValueBase_Dest', 'trValueRef_Dest'])))
+  assert.ok(calls.every((call) => !('page' in call) && !('limit' in call)))
+})
+
+test('sends the applied date range with grouped expense requests', async () => {
+  const requests = []
+  globalThis.fetch = async (_url, options) => {
+    requests.push(JSON.parse(options.body))
+    return json({ ok: true, data: [] })
+  }
+
+  await api.getExpenseDestinationTotals(false, '2026-12-01', '2026-12-31')
+  assert.equal(requests.length, 2)
+  assert.ok(requests.every((request) =>
+    request.startDate === String(new Date(2026, 11, 1, 0, 0, 0, 0).getTime()) &&
+    request.endDate === String(new Date(2026, 11, 31, 23, 59, 59, 999).getTime()),
+  ))
+})
+
+test('adds the selected event to grouped expense requests', async () => {
+  const requests = []
+  globalThis.fetch = async (_url, options) => {
+    requests.push(JSON.parse(options.body))
+    return json({ ok: true, data: [] })
+  }
+
+  await api.getExpenseDestinationTotals(false, undefined, undefined, 'Holiday')
+  assert.equal(requests.length, 2)
+  assert.ok(requests.every((request) => request.filters.trEvent === 'Holiday'))
 })
 
 test('expires completed results after 30 seconds', async () => {
@@ -86,7 +289,7 @@ test('invalidates cached reads after both successful and uncertain writes', asyn
     const body = JSON.parse(options.body)
     if (body.action === 'getItems') {
       reads++
-      return json({ ok: true, data: [], summary: { totals: { trValueBase: reads, trValueRef: 0 } } })
+      return json({ ok: true, data: [{ trSource: 'A', sum_trValueBase: reads, sum_trValueRef: 0 }] })
     }
     return failWrite ? json({ ok: false }, 503) : json({ ok: true })
   }
@@ -115,12 +318,12 @@ test('does not reinsert stale in-flight results after invalidation', async () =>
   globalThis.fetch = async () => {
     calls++
     if (calls === 1) return new Promise((resolve) => { resolveFirst = resolve })
-    return json({ ok: true, data: [], summary: { totals: { trValueBase: 2, trValueRef: 0 } } })
+    return json({ ok: true, data: [{ trSource: 'A', sum_trValueBase: 2, sum_trValueRef: 0 }] })
   }
   const first = api.getAccountTotals(['A'])
   api.clearRemoteDbCache()
   assert.equal((await api.getAccountTotals(['A']))[0].base, 2)
-  resolveFirst(json({ ok: true, data: [], summary: { totals: { trValueBase: 1, trValueRef: 0 } } }))
+  resolveFirst(json({ ok: true, data: [{ trSource: 'A', sum_trValueBase: 1, sum_trValueRef: 0 }] }))
   await first
   assert.equal((await api.getAccountTotals(['A']))[0].base, 2)
   assert.equal(calls, 2)

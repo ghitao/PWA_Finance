@@ -25,6 +25,7 @@ export type SettingsMenuValues = {
   accounts: SettingsMenuEntry[]
   partner_accounts: SettingsMenuEntry[]
   categories: SettingsMenuEntry[]
+  meters: SettingsMenuEntry[]
   events: SettingsMenuEntry[]
   incomes: SettingsMenuEntry[]
   currencies: SettingsMenuEntry[]
@@ -122,6 +123,82 @@ export async function getLatestLocalCurrencyRows(file: File): Promise<LatestCurr
   try {
     const rows = db.exec('SELECT "Date", "refCurrency", "Currency", "Value" FROM "currencies";')[0]?.values ?? []
     return selectLatestCurrencyRows(rows.map(([date, referenceCurrency, currency, value]) => ({ date, referenceCurrency, currency, value })))
+  } finally {
+    db.close()
+  }
+}
+
+export type LocalExpenseDestinationTotal = {
+  name: string
+  expenseBase: number
+  expenseRef: number
+  budgetBase: number
+  budgetRef: number
+}
+
+/** Sums local EXPENSE and BUDGET transactions grouped by trDestination. */
+export async function getLocalExpenseDestinationTotals(
+  file: File,
+  includeAssetExpenses = false,
+  fromDate?: string,
+  toDate?: string,
+  eventFilter?: string,
+): Promise<LocalExpenseDestinationTotal[]> {
+  const SQL = await getSqlJs()
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  if (!hasSqliteHeader(bytes)) throw new Error('Fisierul selectat nu are antet SQLite valid.')
+  const db = new SQL.Database(bytes)
+  try {
+    const tableNames = db.exec("SELECT name FROM sqlite_master WHERE type='table';")[0]?.values
+      .map((row) => String(row[0] ?? ''))
+      .filter(Boolean) ?? []
+    const tableName = tableNames.find((name) => name.toLowerCase() === 'transactions')
+    if (!tableName) return []
+
+    const columnNames = getColumnNamesFromPragma(db.exec(`PRAGMA table_info(${quoteIdentifier(tableName)});`))
+    const findColumn = (expected: string) => columnNames.find((name) => name.toLowerCase() === expected)
+    const typeColumn = findColumn('trtype')
+    const destinationColumn = findColumn('trdestination')
+    if (!typeColumn || !destinationColumn) return []
+    const eventColumn = findColumn('trevent')
+    if (eventFilter?.trim() && !eventColumn) return []
+
+    const baseExpression = trValueBaseDestinationExpression(columnNames)
+    const refExpression = trValueRefDestinationExpression(columnNames)
+    const dateColumn = findColumn('trdate')
+    const remindColumn = findColumn('boremindme')
+    const typeExpression = `UPPER(TRIM(${quoteIdentifier(typeColumn)}))`
+    const filters = [`${typeExpression} IN ('EXPENSE', 'BUDGET')`]
+    if (eventFilter?.trim() && eventColumn) {
+      filters.push(`${quoteIdentifier(eventColumn)} = ${quoteSqlString(eventFilter.trim())}`)
+    }
+    if (dateColumn && fromDate?.trim()) {
+      const dateExpression = `date(CASE WHEN typeof(${quoteIdentifier(dateColumn)}) IN ('integer', 'real') THEN datetime(CASE WHEN CAST(${quoteIdentifier(dateColumn)} AS REAL) > 9999999999 THEN CAST(${quoteIdentifier(dateColumn)} AS REAL) / 1000 ELSE CAST(${quoteIdentifier(dateColumn)} AS REAL) END, 'unixepoch') ELSE datetime(CAST(${quoteIdentifier(dateColumn)} AS TEXT)) END)`
+      filters.push(`${dateExpression} >= date(${quoteSqlString(fromDate.trim())})`)
+      if (toDate?.trim()) filters.push(`${dateExpression} <= date(${quoteSqlString(toDate.trim())})`)
+    }
+    if (!includeAssetExpenses && remindColumn) {
+      filters.push(`TRIM(CAST(${quoteIdentifier(remindColumn)} AS TEXT)) IN ('0', '')`)
+    }
+    const rows = db.exec(
+      `SELECT TRIM(CAST(${quoteIdentifier(destinationColumn)} AS TEXT)) AS destination,
+        ${baseExpression ? `COALESCE(SUM(CASE WHEN ${typeExpression} = 'EXPENSE' THEN ${baseExpression} ELSE 0 END), 0)` : '0'} AS expenseBase,
+        ${refExpression ? `COALESCE(SUM(CASE WHEN ${typeExpression} = 'EXPENSE' THEN ${refExpression} ELSE 0 END), 0)` : '0'} AS expenseRef,
+        ${baseExpression ? `COALESCE(SUM(CASE WHEN ${typeExpression} = 'BUDGET' THEN ${baseExpression} ELSE 0 END), 0)` : '0'} AS budgetBase,
+        ${refExpression ? `COALESCE(SUM(CASE WHEN ${typeExpression} = 'BUDGET' THEN ${refExpression} ELSE 0 END), 0)` : '0'} AS budgetRef
+      FROM ${quoteIdentifier(tableName)}
+      WHERE ${filters.join(' AND ')}
+      GROUP BY TRIM(CAST(${quoteIdentifier(destinationColumn)} AS TEXT));`,
+    )[0]?.values ?? []
+    return rows
+      .map(([name, expenseBase, expenseRef, budgetBase, budgetRef]) => ({
+        name: String(name ?? '').trim(),
+        expenseBase: Number(expenseBase) || 0,
+        expenseRef: Number(expenseRef) || 0,
+        budgetBase: Number(budgetBase) || 0,
+        budgetRef: Number(budgetRef) || 0,
+      }))
+      .filter((item) => item.name)
   } finally {
     db.close()
   }
@@ -302,6 +379,7 @@ function loadSettingsMenuValues(db: InstanceType<SqlJsStatic['Database']>): Sett
     accounts: loadSettingsRowsByType(db, 'accounts'),
     partner_accounts: loadSettingsRowsByType(db, 'partner_accounts'),
     categories: loadSettingsRowsByType(db, 'categories'),
+    meters: loadSettingsRowsByType(db, 'meters'),
     events: loadSettingsRowsByType(db, 'events'),
     incomes: loadSettingsRowsByType(db, 'incomes'),
     currencies: loadSettingsRowsByType(db, 'currencies'),
@@ -536,6 +614,20 @@ function trValueRefExpression(columnNames: string[]): string {
   }
 
   return numericColumnExpression(trValueRefColumnName)
+}
+
+function trValueBaseDestinationExpression(columnNames: string[]): string {
+  const columnName = columnNames.find((name) =>
+    ['trvaluebase_dest', 'trvalue_base_dest'].includes(name.toLowerCase()),
+  )
+  return columnName ? numericColumnExpression(columnName) : ''
+}
+
+function trValueRefDestinationExpression(columnNames: string[]): string {
+  const columnName = columnNames.find((name) =>
+    ['trvalueref_dest', 'trvalue_ref_dest'].includes(name.toLowerCase()),
+  )
+  return columnName ? numericColumnExpression(columnName) : ''
 }
 
 export async function inspectLocalSqlite(
