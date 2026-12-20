@@ -41,6 +41,11 @@ import {
   type MeterTariff,
 } from './api/dbApi'
 
+declare const __APP_VERSION__: string
+declare const __BUILD_DATE__: string
+declare const __GIT_COMMIT__: string
+declare const __GIT_DIRTY__: boolean
+
 type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'meters' | 'setari' | 'new-note' | 'fixer-log'
 const MENU_TITLES: Record<MenuItem, string> = {
   'new-note': 'New Note',
