@@ -1788,7 +1788,7 @@ function MeterTariffsDialog({ meter, onClose }: { meter: SettingsMenuEntry; onCl
     <div className='settings-edit-overlay' role='presentation' onMouseDown={(event) => {
       if (event.target === event.currentTarget && !isSaving) onClose()
     }}>
-      <div className='settings-edit-dialog' role='dialog' aria-modal='true' aria-labelledby='meter-tariffs-title'>
+      <div className='settings-edit-dialog meter-tariffs-dialog' role='dialog' aria-modal='true' aria-labelledby='meter-tariffs-title'>
         <h2 id='meter-tariffs-title'>Tariffs — {meter.name}</h2>
         {result?.error && <p role='alert' className='settings-edit-error'>{result.error}</p>}
         {isLoading ? (
@@ -1796,43 +1796,58 @@ function MeterTariffsDialog({ meter, onClose }: { meter: SettingsMenuEntry; onCl
         ) : tariffs.length === 0 ? (
           <p>Nu exista tarife pentru acest meter.</p>
         ) : (
-          <div className='finance-table-wrap' style={{ overflowX: 'auto' }}>
-            <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '520px', width: '100%' }}>
-              <thead>
-                <tr>
-                  {['Valid from', `Price / ${meter.currency || 'unit'}`, 'Note'].map((column) => (
-                    <th key={column} className='finance-table-th' style={{ textAlign: 'left', borderBottom: '1px solid #ddd', padding: '8px' }}>
-                      {column}
-                    </th>
-                  ))}
-                  <th aria-label='Actions' className='finance-table-th' style={{ borderBottom: '1px solid #ddd', padding: '8px' }} />
-                </tr>
-              </thead>
-              <tbody>
-                {tariffs.map((tariff) => (
-                  <tr key={tariff.id} className='finance-table-row'>
-                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
-                      {DATE_ONLY_FORMATTER.format(new Date(tariff.valid_from))}
-                    </td>
-                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
-                      {METER_INDEX_FORMATTER.format(tariff.price_per_unit)} {tariff.currency_code}
-                    </td>
-                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px' }}>
-                      {tariff.note || '-'}
-                    </td>
-                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', textAlign: 'right' }}>
-                      <DesktopActionsMenu
-                        label={`Actions for meter tariff ${tariff.id}`}
-                        includeCopy={false}
-                        onEdit={() => editTariff(tariff)}
-                        onDelete={() => void removeTariff(tariff)}
-                      />
-                    </td>
+          <>
+            <div className='finance-table-wrap meter-tariffs-desktop' style={{ overflowX: 'auto' }}>
+              <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '520px', width: '100%' }}>
+                <thead>
+                  <tr>
+                    {['Valid from', `Price / ${meter.currency || 'unit'}`, 'Note'].map((column) => (
+                      <th key={column} className='finance-table-th' style={{ textAlign: 'left', borderBottom: '1px solid #ddd', padding: '8px' }}>
+                        {column}
+                      </th>
+                    ))}
+                    <th aria-label='Actions' className='finance-table-th' style={{ borderBottom: '1px solid #ddd', padding: '8px' }} />
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {tariffs.map((tariff) => (
+                    <tr key={tariff.id} className='finance-table-row'>
+                      <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
+                        {DATE_ONLY_FORMATTER.format(new Date(tariff.valid_from))}
+                      </td>
+                      <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
+                        {METER_INDEX_FORMATTER.format(tariff.price_per_unit)} {tariff.currency_code}
+                      </td>
+                      <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px' }}>
+                        {tariff.note || '-'}
+                      </td>
+                      <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', textAlign: 'right' }}>
+                        <DesktopActionsMenu
+                          label={`Actions for meter tariff ${tariff.id}`}
+                          includeCopy={false}
+                          onEdit={() => editTariff(tariff)}
+                          onDelete={() => void removeTariff(tariff)}
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className='meter-tariff-mobile-list'>
+              {tariffs.map((tariff) => (
+                <article key={tariff.id} className='meter-tariff-mobile-card'>
+                  <div><span>Valid from</span><strong>{DATE_ONLY_FORMATTER.format(new Date(tariff.valid_from))}</strong></div>
+                  <div><span>Price / {meter.currency || 'unit'}</span><strong>{METER_INDEX_FORMATTER.format(tariff.price_per_unit)} {tariff.currency_code}</strong></div>
+                  <div><span>Note</span><strong>{tariff.note || '-'}</strong></div>
+                  <div className='settings-edit-actions'>
+                    <button type='button' onClick={() => editTariff(tariff)}>Edit</button>
+                    <button type='button' onClick={() => void removeTariff(tariff)}>Delete</button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </>
         )}
         {error && <p role='alert' className='settings-edit-error'>{error}</p>}
         {!draft ? (

@@ -216,6 +216,15 @@ code {
   text-align: left;
 }
 
+.meter-tariffs-dialog {
+  width: min(100%, 560px);
+  min-width: 0;
+}
+
+.meter-tariff-mobile-list {
+  display: none;
+}
+
 .settings-edit-dialog h2 {
   margin: 0;
 }
@@ -401,6 +410,58 @@ code {
 @media (max-width: 768px) {
   .new-note-create {
     width: 100%;
+  }
+
+  .settings-edit-overlay {
+    padding: 12px;
+  }
+
+  .meter-tariffs-dialog {
+    width: 100%;
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
+    padding: 14px;
+    gap: 12px;
+  }
+
+  .meter-tariffs-desktop {
+    display: none;
+  }
+
+  .meter-tariff-mobile-list {
+    display: grid;
+    gap: 10px;
+  }
+
+  .meter-tariff-mobile-card {
+    display: grid;
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card-row-bg-odd);
+  }
+
+  .meter-tariff-mobile-card > div:not(.settings-edit-actions) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+    gap: 8px;
+    text-align: left;
+  }
+
+  .meter-tariff-mobile-card span {
+    color: var(--text);
+  }
+
+  .meter-tariff-mobile-card strong {
+    min-width: 0;
+    color: var(--text-h);
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .meter-tariff-mobile-card .settings-edit-actions {
+    justify-content: flex-start;
   }
 
   .finance-app {
