@@ -37,6 +37,32 @@ test('refreshes previously cached transaction pages after creating a note', asyn
   assert.equal(pageReads, 2)
 })
 
+test('sums the complete filtered transaction set when the API omits aggregate totals', async () => {
+  const rows = Array.from({ length: 12 }, (_, index) => ({
+    id: index + 1,
+    trType: 'EXPENSE',
+    trValueBase: index + 1,
+    trValueRef: (index + 1) * 2,
+  }))
+  const requestedBodies = []
+  globalThis.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body)
+    requestedBodies.push(body)
+    if (body.table === 'settings') return json({ ok: true, data: [] })
+    if (body.table !== 'transactions') throw new Error('Unexpected request')
+    if (body.limit === 10) return json({ ok: true, data: rows.slice(0, 10), pagination: { totalRows: rows.length } })
+    if (body.sumBy) return json({ ok: true, data: rows, pagination: { totalRows: rows.length } })
+    return json({ ok: true, data: [] })
+  }
+
+  const result = await api.inspectRemoteDb({ transactionsLimit: 10, transactionsTypeFilter: 'EXPENSE' })
+  assert.equal(result.latestTransactions.sumTrValueBase, 78)
+  assert.equal(result.latestTransactions.sumTrValueRef, 156)
+  assert.equal(result.latestTransactions.sumBaseScope, 'all')
+  assert.equal(result.latestTransactions.sumRefScope, 'all')
+  assert.ok(requestedBodies.some((body) => body.limit === 500 && body.sumBy && body.filters.trType === 'EXPENSE'))
+})
+
 test('invalidates cached transaction pages when a write response is uncertain', async () => {
   let created = false
   globalThis.fetch = async (_url, options) => {

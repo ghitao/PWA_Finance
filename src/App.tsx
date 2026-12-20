@@ -72,8 +72,8 @@ const METER_INDEX_FORMATTER = new Intl.NumberFormat('ro-RO', { maximumFractionDi
 const BUILD_DATE_FORMATTER = new Intl.DateTimeFormat('ro-RO', { dateStyle: 'medium', timeStyle: 'short' })
 const APP_BUILD_DATE = new Date(__BUILD_DATE__)
 const TRANSACTION_AMOUNT_FORMATTER = new Intl.NumberFormat('ro-RO', {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
 })
 const EXCHANGE_RATE_FORMATTER = new Intl.NumberFormat('en-US', {
   minimumFractionDigits: 2,
@@ -353,6 +353,44 @@ function getLocalDateInputValue(): string {
   return getLocalDateInputValueFromDate(new Date())
 }
 
+function getCurrentMonthDateRange(): { from: string; to: string } {
+  const now = new Date()
+  return {
+    from: getLocalDateInputValueFromDate(new Date(now.getFullYear(), now.getMonth(), 1)),
+    to: getLocalDateInputValueFromDate(new Date(now.getFullYear(), now.getMonth() + 1, 0)),
+  }
+}
+
+function getPeriodModeForDateRange(from: string, to: string): 'day' | 'month' | 'year' | null {
+  if (!from || !to) return null
+  const dateParts = from.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!dateParts) return null
+  const [, yearText, monthText, dayText] = dateParts
+  const year = Number(yearText)
+  const month = Number(monthText) - 1
+  const day = Number(dayText)
+  if (getLocalDateInputValueFromDate(new Date(year, month, day)) !== from) return null
+  if (from === to) return 'day'
+  if (from === getLocalDateInputValueFromDate(new Date(year, 0, 1)) &&
+    to === getLocalDateInputValueFromDate(new Date(year, 11, 31))) return 'year'
+  if (from === getLocalDateInputValueFromDate(new Date(year, month, 1)) &&
+    to === getLocalDateInputValueFromDate(new Date(year, month + 1, 0))) return 'month'
+  return null
+}
+
+function getPeriodCursorForDateRange(from: string): { year: number; month: number; day: number } {
+  const dateParts = from.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (dateParts) {
+    const [, yearText, monthText, dayText] = dateParts
+    const year = Number(yearText)
+    const month = Number(monthText) - 1
+    const day = Number(dayText)
+    if (getLocalDateInputValueFromDate(new Date(year, month, day)) === from) return { year, month, day }
+  }
+  const now = new Date()
+  return { year: now.getFullYear(), month: now.getMonth(), day: now.getDate() }
+}
+
 type RateSource = File | 'remote' | null
 type RateCache = { source: RateSource; generation: number; rates: Map<string, Promise<CurrencyRate>> }
 
@@ -562,6 +600,7 @@ function PeriodTotalsWidget({
       : String(cursor.year)
   const savedBase = Math.abs(totals?.income.base ?? 0) - Math.abs(totals?.expense.base ?? 0)
   const savedRef = Math.abs(totals?.income.ref ?? 0) - Math.abs(totals?.expense.ref ?? 0)
+  const isOverspent = savedBase < 0
   const maxBase = Math.max(1, Math.abs(savedBase), ...PERIOD_ROWS.map((row) => Math.abs(totals?.[row.key].base ?? 0)))
   return (
     <div className='monthly-widget'>
@@ -577,7 +616,7 @@ function PeriodTotalsWidget({
           ›
         </button>
       </div>
-      {!isRemote && <p className='monthly-widget__note'>Conecteaza-te la API (Comenzi) ca sa vezi totalurile.</p>}
+      {!isRemote && <p className='monthly-widget__note'>Connecting to API ... wait or go to Comenzi to check the settings.</p>}
       {error && <p className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
       {isRemote && (
         <div className={`monthly-widget__rows${isLoading ? ' monthly-widget__rows--loading' : ''}`}>
@@ -597,9 +636,9 @@ function PeriodTotalsWidget({
           })}
           <div className='monthly-row'>
             <div className='monthly-bar'>
-              <div className={`monthly-bar__fill monthly-bar__fill--${savedBase < 0 ? 'expense' : 'saved'}`} style={{ width: `${(Math.abs(savedBase) / maxBase) * 100}%` }} />
+              <div className={`monthly-bar__fill monthly-bar__fill--${isOverspent ? 'expense' : 'saved'}`} style={{ width: `${(Math.abs(savedBase) / maxBase) * 100}%` }} />
               <span className='monthly-bar__value'>
-                Saved: {PERIOD_TOTAL_FORMATTER.format(savedBase)} {currencies.base} / {PERIOD_TOTAL_FORMATTER.format(savedRef)} {currencies.ref}
+                {isOverspent ? 'Overspent' : 'Saved'}: {PERIOD_TOTAL_FORMATTER.format(savedBase)} {currencies.base} / {PERIOD_TOTAL_FORMATTER.format(savedRef)} {currencies.ref}
               </span>
             </div>
           </div>
@@ -613,9 +652,10 @@ function AccountsWidget({ isRemote, accountNames, currencies }: { isRemote: bool
   const [totals, setTotals] = useState<AccountTotal[]>([])
   const [error, setError] = useState('')
   const [isLoading, setIsLoading] = useState(false)
+  const [isExpanded, setIsExpanded] = useState(false)
   const namesKey = accountNames.join('|')
   useEffect(() => {
-    if (!isRemote || accountNames.length === 0) {
+    if (!isExpanded || !isRemote || accountNames.length === 0) {
       setTotals([])
       return
     }
@@ -643,48 +683,61 @@ function AccountsWidget({ isRemote, accountNames, currencies }: { isRemote: bool
       cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRemote, namesKey])
+  }, [isExpanded, isRemote, namesKey])
   const maxBase = Math.max(1, ...totals.map((item) => Math.abs(item.base)))
   // Positive values first (largest to smallest), negative values last.
   const sortedTotals = [...totals].sort((x, y) => Number(y.base >= 0) - Number(x.base >= 0) || y.base - x.base)
   return (
     <div className='monthly-widget'>
-      <div className='monthly-widget__header'>
-        <div className='monthly-widget__title'>
-          <strong>My Accounts</strong>
-        </div>
-      </div>
-      {!isRemote && <p className='monthly-widget__note'>Conecteaza-te la API (Comenzi) ca sa vezi conturile.</p>}
-      {isRemote && accountNames.length === 0 && <p className='monthly-widget__note'>Nu exista conturi active.</p>}
-      {error && <p className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
-      {isRemote && (
-        <div className={`monthly-widget__rows${isLoading ? ' monthly-widget__rows--loading' : ''}`}>
-          {sortedTotals.map((item) => (
-            <div key={item.name} className='monthly-row'>
-              <div className='monthly-row__label'>{item.name}</div>
-              <div className='monthly-bar'>
-                <div
-                  className={`monthly-bar__fill monthly-bar__fill--${item.base < 0 ? 'expense' : 'income'}`}
-                  style={{ width: `${(Math.abs(item.base) / maxBase) * 100}%` }}
-                />
-                <span className='monthly-bar__value'>
-                  {VALUE_SUM_FORMATTER.format(item.base)} {currencies.base} / {VALUE_SUM_FORMATTER.format(item.ref)} {currencies.ref}
-                </span>
-              </div>
+      <button
+        type='button'
+        aria-expanded={isExpanded}
+        aria-controls='my-accounts-content'
+        onClick={() => setIsExpanded((expanded) => !expanded)}
+        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', padding: 0, border: 0, background: 'transparent', color: 'inherit', font: 'inherit', textAlign: 'left', cursor: 'pointer' }}
+      >
+        <strong>My Accounts</strong>
+        <span aria-hidden='true'>{isExpanded ? '−' : '+'}</span>
+      </button>
+      {isExpanded && (
+        <div id='my-accounts-content'>
+          {!isRemote && <p className='monthly-widget__note'>Conecteaza-te la API (Comenzi) ca sa vezi conturile.</p>}
+          {isRemote && accountNames.length === 0 && <p className='monthly-widget__note'>Nu exista conturi active.</p>}
+          {error && <p className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
+          {isRemote && accountNames.length > 0 && (
+            <div className={`monthly-widget__rows${isLoading ? ' monthly-widget__rows--loading' : ''}`}>
+              {isLoading && totals.length === 0 && <p className='monthly-widget__note' role='status'>Loading accounts...</p>}
+              {sortedTotals.map((item) => (
+                <div key={item.name} className='monthly-row'>
+                  <div className='monthly-row__label'>{item.name}</div>
+                  <div className='monthly-bar'>
+                    <div
+                      className={`monthly-bar__fill monthly-bar__fill--${item.base < 0 ? 'expense' : 'income'}`}
+                      style={{ width: `${(Math.abs(item.base) / maxBase) * 100}%` }}
+                    />
+                    <span className='monthly-bar__value'>
+                      {VALUE_SUM_FORMATTER.format(item.base)} {currencies.base} / {VALUE_SUM_FORMATTER.format(item.ref)} {currencies.ref}
+                    </span>
+                  </div>
+                </div>
+              ))}
             </div>
-          ))}
+          )}
         </div>
       )}
     </div>
   )
 }
-function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, eventNames, currencies, onBarClick }: {
+function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, eventNames, currencies, fromDate, toDate, onDateRangeChange, onBarClick }: {
   isRemote: boolean
   file: File | null
   generation: number
   includeAssetExpenses: boolean
   eventNames: string[]
   currencies: CurrencyLabels
+  fromDate: string
+  toDate: string
+  onDateRangeChange: (fromDate: string, toDate: string) => void
   onBarClick: (type: 'EXPENSE' | 'BUDGET', category: string, fromDate: string, toDate: string, event: string) => void
 }) {
   const [totals, setTotals] = useState<Array<{
@@ -696,14 +749,8 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
   }>>([])
   const [error, setError] = useState('')
   const [isLoading, setIsLoading] = useState(false)
-  const [fromDateInput, setFromDateInput] = useState(() => {
-    const now = new Date()
-    return getLocalDateInputValueFromDate(new Date(now.getFullYear(), now.getMonth(), 1))
-  })
-  const [toDateInput, setToDateInput] = useState(() => {
-    const now = new Date()
-    return getLocalDateInputValueFromDate(new Date(now.getFullYear(), now.getMonth() + 1, 0))
-  })
+  const [fromDateInput, setFromDateInput] = useState(fromDate)
+  const [toDateInput, setToDateInput] = useState(toDate)
   const [appliedFromDate, setAppliedFromDate] = useState(fromDateInput)
   const [appliedToDate, setAppliedToDate] = useState(toDateInput)
   const [dateFilterError, setDateFilterError] = useState('')
@@ -711,12 +758,15 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
   const [pieCurrency, setPieCurrency] = useState<'base' | 'reference'>('reference')
   const [viewMode, setViewMode] = useState<'bars' | 'pie'>('bars')
   const [selectedPieDestination, setSelectedPieDestination] = useState('')
-  const [periodMode, setPeriodMode] = useState<'month' | 'year' | null>('month')
+  const initialPeriodMode = getPeriodModeForDateRange(fromDate, toDate)
+  const [periodMode, setPeriodMode] = useState<'month' | 'year' | null>(
+    initialPeriodMode === 'month' || initialPeriodMode === 'year' ? initialPeriodMode : null,
+  )
   const pendingPeriodDateRef = useRef<string | null>(null)
   const periodDateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [monthCursor, setMonthCursor] = useState(() => {
-    const now = new Date()
-    return { year: now.getFullYear(), month: now.getMonth() }
+    const cursor = getPeriodCursorForDateRange(fromDate)
+    return { year: cursor.year, month: cursor.month }
   })
 
   const clearPeriodDateTimer = () => {
@@ -733,6 +783,7 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
     setToDateInput(to)
     setAppliedFromDate(from)
     setAppliedToDate(to)
+    onDateRangeChange(from, to)
     setDateFilterError('')
   }
 
@@ -781,7 +832,9 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
     setPeriodMode(null)
     setDateFilterError('')
     setAppliedFromDate(fromDateInput)
-    setAppliedToDate(fromDateInput ? toDateInput : '')
+    const appliedTo = toDateInput
+    setAppliedToDate(appliedTo)
+    onDateRangeChange(fromDateInput, appliedTo)
   }
 
   const resetDateFilter = () => {
@@ -791,6 +844,7 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
     setToDateInput('')
     setAppliedFromDate('')
     setAppliedToDate('')
+    onDateRangeChange('', '')
     setDateFilterError('')
     setPeriodMode(null)
   }
@@ -1131,7 +1185,13 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
   )
 }
 
-function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: SettingsMenuEntry[] }) {
+function MetersWidget({ isRemote, meters, fromDate, toDate, onDateRangeChange }: {
+  isRemote: boolean
+  meters: SettingsMenuEntry[]
+  fromDate: string
+  toDate: string
+  onDateRangeChange: (fromDate: string, toDate: string) => void
+}) {
   const meterOptions = meters.filter((meter) => meter.boEnabled && meter.name &&
     meter.id !== undefined && Number.isSafeInteger(meter.id) && meter.id > 0)
   const [selectedMeterId, setSelectedMeterId] = useState('')
@@ -1159,15 +1219,18 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
   const [isSaving, setIsSaving] = useState(false)
   const [actionError, setActionError] = useState('')
   const [actionMessage, setActionMessage] = useState('')
-  const [fromDateInput, setFromDateInput] = useState('')
-  const [toDateInput, setToDateInput] = useState('')
-  const [appliedFromDate, setAppliedFromDate] = useState('')
-  const [appliedToDate, setAppliedToDate] = useState('')
+  const [fromDateInput, setFromDateInput] = useState(fromDate)
+  const [toDateInput, setToDateInput] = useState(toDate)
+  const [appliedFromDate, setAppliedFromDate] = useState(fromDate)
+  const [appliedToDate, setAppliedToDate] = useState(toDate)
   const [dateFilterError, setDateFilterError] = useState('')
-  const [periodMode, setPeriodMode] = useState<'year' | 'month' | null>(null)
+  const initialPeriodMode = getPeriodModeForDateRange(fromDate, toDate)
+  const [periodMode, setPeriodMode] = useState<'year' | 'month' | null>(
+    initialPeriodMode === 'year' || initialPeriodMode === 'month' ? initialPeriodMode : null,
+  )
   const [periodCursor, setPeriodCursor] = useState(() => {
-    const now = new Date()
-    return { year: now.getFullYear(), month: now.getMonth() }
+    const cursor = getPeriodCursorForDateRange(fromDate)
+    return { year: cursor.year, month: cursor.month }
   })
 
   useEffect(() => {
@@ -1239,6 +1302,7 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
     setToDateInput(to)
     setAppliedFromDate(from)
     setAppliedToDate(to)
+    onDateRangeChange(from, to)
     setDateFilterError('')
   }
 
@@ -1257,6 +1321,7 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
     }
     setAppliedFromDate(fromDateInput)
     setAppliedToDate(toDateInput)
+    onDateRangeChange(fromDateInput, toDateInput)
     setPeriodMode(null)
     setDateFilterError('')
   }
@@ -1266,6 +1331,7 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
     setToDateInput('')
     setAppliedFromDate('')
     setAppliedToDate('')
+    onDateRangeChange('', '')
     setPeriodMode(null)
     const now = new Date()
     setPeriodCursor({ year: now.getFullYear(), month: now.getMonth() })
@@ -1443,7 +1509,77 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
       ) : filteredReadingRows.length === 0 ? (
         <p className='monthly-widget__note'>{appliedFromDate || appliedToDate ? 'Nu exista citiri in perioada selectata.' : 'Nu exista citiri pentru acest meter.'}</p>
       ) : (
-        <div className='finance-table-wrap' style={{ overflowX: 'auto' }}>
+        <>
+        <div className='finance-mobile-cards meters-mobile-cards'>
+          {filteredReadingRows.map(({ reading, consumption, cost, tariff }) => (
+            <article key={reading.id} className='finance-mobile-card meters-mobile-card'>
+              <div className='meters-mobile-card__header'>
+                <span className='meters-mobile-card__badge'>ME</span>
+                <div className='meters-mobile-card__meter'>
+                  <strong>{selectedMeter?.name || 'Meter'}</strong>
+                  <span>{DATE_ONLY_FORMATTER.format(new Date(reading.reading_date))}</span>
+                </div>
+                <strong className='meters-mobile-card__index'>
+                  {METER_INDEX_FORMATTER.format(reading.meter_index)} {selectedMeter?.currency || ''}
+                </strong>
+              </div>
+              {reading.note && <p className='meters-mobile-card__note'>{reading.note}</p>}
+              <div className='meters-mobile-card__metrics'>
+                <div>
+                  <span>Consumption</span>
+                  <strong>{consumption === null ? '-' : `${METER_INDEX_FORMATTER.format(consumption)} ${selectedMeter?.currency || ''}`}</strong>
+                </div>
+                <div>
+                  <span>Cost</span>
+                  <strong>{consumption === null ? '-' : tariffsLoading ? '...' : cost === null ? '-' : `${VALUE_SUM_FORMATTER.format(cost)} ${tariff?.currency_code ?? ''}`}</strong>
+                </div>
+              </div>
+              <details
+                className='finance-mobile-actions meters-mobile-card__actions'
+                name='meter-reading-actions'
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    event.currentTarget.open = false
+                    event.currentTarget.querySelector('summary')?.focus()
+                  }
+                }}
+              >
+                <summary aria-label={`Actions for meter reading ${reading.id}`}>⋮</summary>
+                <div className='finance-mobile-actions__menu'>
+                  <button type='button' onClick={(event) => {
+                    event.currentTarget.closest('details')?.removeAttribute('open')
+                    openReadingEditor(reading, 'edit')
+                  }}>Edit</button>
+                  <button type='button' onClick={(event) => {
+                    event.currentTarget.closest('details')?.removeAttribute('open')
+                    openReadingEditor(reading, 'copy')
+                  }}>Copy</button>
+                  <button type='button' onClick={(event) => {
+                    event.currentTarget.closest('details')?.removeAttribute('open')
+                    void removeReading(reading)
+                  }}>Delete</button>
+                </div>
+              </details>
+            </article>
+          ))}
+          <article className='finance-mobile-card meters-mobile-total'>
+            <strong>Total</strong>
+            <div className='meters-mobile-card__metrics'>
+              <div>
+                <span>Consumption</span>
+                <strong>{intervalRows.length === 0 ? '-' : `${METER_INDEX_FORMATTER.format(totalConsumption)} ${selectedMeter?.currency || ''}`}</strong>
+              </div>
+              <div>
+                <span>Cost</span>
+                <strong>{totalCost}</strong>
+              </div>
+            </div>
+          </article>
+        </div>
+        <div className='finance-table-wrap finance-desktop-table' style={{ overflowX: 'auto' }}>
           <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '700px', width: '100%' }}>
             <thead>
               <tr>
@@ -1501,6 +1637,7 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
             </tfoot>
           </table>
         </div>
+        </>
       )}
       {tariffError && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>Nu s-au putut incarca tarifele: {tariffError}</p>}
       {readingDraft && (
@@ -1735,8 +1872,9 @@ function MeterTariffsDialog({ meter, onClose }: { meter: SettingsMenuEntry; onCl
 function LatestCurrenciesWidget({ isRemote, file, generation }: { isRemote: boolean; file: File | null; generation: number }) {
   const source = isRemote ? 'remote' : file
   const [result, setResult] = useState<{ source: File | 'remote'; generation: number; rows: LatestCurrencyRow[]; error: string } | null>(null)
+  const [isExpanded, setIsExpanded] = useState(false)
   useEffect(() => {
-    if (!source) return
+    if (!isExpanded || !source) return
     let cancelled = false
     const request = source === 'remote' ? getLatestRemoteCurrencyRows() : getLatestLocalCurrencyRows(source)
     request.then((rows) => {
@@ -1745,23 +1883,36 @@ function LatestCurrenciesWidget({ isRemote, file, generation }: { isRemote: bool
       if (!cancelled) setResult({ source, generation, rows: [], error: toErrorMessage(error) })
     })
     return () => { cancelled = true }
-  }, [source, generation])
+  }, [isExpanded, source, generation])
   const current = result?.source === source && result.generation === generation ? result : null
   return (
     <div className='monthly-widget'>
-      <div className='monthly-widget__header'><div className='monthly-widget__title'><strong>Latest Currencies</strong></div></div>
-      {!source ? <p className='monthly-widget__note'>Connect to a database to see currency rates.</p>
-        : !current ? <p className='monthly-widget__note' role='status'>Loading currency rates...</p>
-          : current.error ? <p className='monthly-widget__note monthly-widget__note--error' role='alert'>{current.error}</p>
-            : current.rows.length === 0 ? <p className='monthly-widget__note'>No currency rates available.</p>
-              : <ul className='latest-currencies'>
-                {current.rows.map((row, index) => (
-                  <li className='latest-currencies__row' key={`${row.date}-${row.referenceCurrency}-${row.currency}-${index}`}>
-                    <time dateTime={row.date}>{row.date}</time>
-                    <span>1 {row.referenceCurrency} = {LATEST_RATE_FORMATTER.format(row.value)} {row.currency}</span>
-                  </li>
-                ))}
-              </ul>}
+      <button
+        type='button'
+        aria-expanded={isExpanded}
+        aria-controls='latest-currencies-content'
+        onClick={() => setIsExpanded((expanded) => !expanded)}
+        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', padding: 0, border: 0, background: 'transparent', color: 'inherit', font: 'inherit', textAlign: 'left', cursor: 'pointer' }}
+      >
+        <strong>Latest Currencies</strong>
+        <span aria-hidden='true'>{isExpanded ? '−' : '+'}</span>
+      </button>
+      {isExpanded && (
+        <div id='latest-currencies-content'>
+          {!source ? <p className='monthly-widget__note'>Connect to a database to see currency rates.</p>
+            : !current ? <p className='monthly-widget__note' role='status'>Loading currency rates...</p>
+              : current.error ? <p className='monthly-widget__note monthly-widget__note--error' role='alert'>{current.error}</p>
+                : current.rows.length === 0 ? <p className='monthly-widget__note'>No currency rates available.</p>
+                  : <ul className='latest-currencies'>
+                    {current.rows.map((row, index) => (
+                      <li className='latest-currencies__row' key={`${row.date}-${row.referenceCurrency}-${row.currency}-${index}`}>
+                        <time dateTime={row.date}>{row.date}</time>
+                        <span>1 {row.referenceCurrency} = {LATEST_RATE_FORMATTER.format(row.value)} {row.currency}</span>
+                      </li>
+                    ))}
+                  </ul>}
+        </div>
+      )}
     </div>
   )
 }
@@ -1882,14 +2033,16 @@ function App() {
   const [transactionsPageSize, setTransactionsPageSize] = useState(DEFAULT_TRANSACTIONS_PAGE_SIZE)
   const [descriptionFilterInput, setDescriptionFilterInput] = useState('')
   const [appliedDescriptionFilter, setAppliedDescriptionFilter] = useState('')
-  const [fromDateInput, setFromDateInput] = useState('')
-  const [toDateInput, setToDateInput] = useState('')
-  const [appliedFromDate, setAppliedFromDate] = useState('')
-  const [appliedToDate, setAppliedToDate] = useState('')
-  const [transactionsPeriodMode, setTransactionsPeriodMode] = useState<'day' | 'month' | 'year' | null>(null)
+  const initialSharedDateRange = useRef(getCurrentMonthDateRange()).current
+  const [fromDateInput, setFromDateInput] = useState(initialSharedDateRange.from)
+  const [toDateInput, setToDateInput] = useState(initialSharedDateRange.to)
+  const [appliedFromDate, setAppliedFromDate] = useState(initialSharedDateRange.from)
+  const [appliedToDate, setAppliedToDate] = useState(initialSharedDateRange.to)
+  const [transactionsPeriodMode, setTransactionsPeriodMode] = useState<'day' | 'month' | 'year' | null>(
+    () => getPeriodModeForDateRange(initialSharedDateRange.from, initialSharedDateRange.to),
+  )
   const [transactionsPeriodCursor, setTransactionsPeriodCursor] = useState(() => {
-    const now = new Date()
-    return { year: now.getFullYear(), month: now.getMonth(), day: now.getDate() }
+    return getPeriodCursorForDateRange(initialSharedDateRange.from)
   })
   const pendingTransactionsPeriodDateRef = useRef<string | null>(null)
   const transactionsPeriodDateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1945,13 +2098,15 @@ function App() {
   }
 
   const effectiveNoteCurrency = newNoteCurrency || (!usesSettingCurrency ? referenceCurrency : '')
+  const todayDate = getLocalDateInputValue()
+  const conversionDate = newNoteType === 'BUDGET' && newNoteDate > todayDate ? todayDate : newNoteDate
   const transactionCurrencies = [...new Set([
     effectiveNoteCurrency,
     ...(['BUDGET', 'ASSET_ADJ', 'METER_INDEX'].includes(newNoteType) ? [] : [newNoteAccountCurrency]),
     currencyLabel(settingsMenuValues.basecurrency, ''),
     currencyLabel(settingsMenuValues.referencecurrency, ''),
   ].filter(Boolean))].join(',')
-  const ratesReady = !isMeterIndex && Boolean(newNoteDate && effectiveNoteCurrency && currencyLabel(settingsMenuValues.basecurrency, '') &&
+  const ratesReady = !isMeterIndex && Boolean(conversionDate && effectiveNoteCurrency && currencyLabel(settingsMenuValues.basecurrency, '') &&
     currencyLabel(settingsMenuValues.referencecurrency, '') && (newNoteType === 'BUDGET' || newNoteAccountCurrency))
   useEffect(() => {
     let cancelled = false
@@ -2143,8 +2298,10 @@ function App() {
         return
       }
       const num = serializeAmount
+      const currentDate = getLocalDateInputValue()
+      const rateDate = isBudget && newNoteDate > currentDate ? currentDate : newNoteDate
       const convert = async (amount: number, currency: string, target: string) =>
-        amount * (await currencyMultiplier(cache, 'remote', generation, currency, target, newNoteDate, fixerKey, transactionCurrencies)).multiplier
+        amount * (await currencyMultiplier(cache, 'remote', generation, currency, target, rateDate, fixerKey, transactionCurrencies)).multiplier
       const [dest, source] = await Promise.all([
         Promise.all([convert(Math.abs(value1), effectiveNoteCurrency, baseCode), convert(Math.abs(value1), effectiveNoteCurrency, refCode)]),
         Promise.all([convert(Math.abs(value2!), currency2, baseCode), convert(Math.abs(value2!), currency2, refCode)]),
@@ -2229,9 +2386,12 @@ function App() {
     const dateValue = trDateIndex >= 0 ? formatTrDateValue(row[trDateIndex] ?? '') : ''
     const typeValue = trTypeIndex >= 0 ? row[trTypeIndex] ?? '' : ''
     const isMeterRow = typeValue === 'METER_INDEX'
-    const accountValue = isMeterRow ? '' : trSourceIndex >= 0 ? row[trSourceIndex] ?? '' : ''
+    const isBudgetRow = typeValue.toUpperCase() === 'BUDGET'
+    const accountValue = isMeterRow ? '' : isBudgetRow
+      ? trDestinationIndex >= 0 ? row[trDestinationIndex] ?? '' : ''
+      : trSourceIndex >= 0 ? row[trSourceIndex] ?? '' : ''
     const eventValue = isMeterRow ? '' : trEventIndex >= 0 ? row[trEventIndex] ?? '' : ''
-    const forValue = trDestinationIndex >= 0 ? row[trDestinationIndex] ?? '' : ''
+    const forValue = isBudgetRow ? '' : trDestinationIndex >= 0 ? row[trDestinationIndex] ?? '' : ''
     const descriptionValue = trDescriptionIndex >= 0 ? row[trDescriptionIndex] ?? '' : ''
     const valuePart = isMeterRow
       ? trValueDestIndex >= 0 ? row[trValueDestIndex] ?? '' : ''
@@ -2279,8 +2439,7 @@ function App() {
   const activeCategoryFilter = selectedCategory === 'all' ? undefined : selectedCategory
   const activeDescriptionFilter = appliedDescriptionFilter.trim().length > 0 ? appliedDescriptionFilter : undefined
   const activeFromDateFilter = appliedFromDate.trim().length > 0 ? appliedFromDate : undefined
-  const activeToDateFilter =
-    appliedFromDate.trim().length > 0 && appliedToDate.trim().length > 0 ? appliedToDate : undefined
+  const activeToDateFilter = appliedToDate.trim().length > 0 ? appliedToDate : undefined
   const activeSettingsSubmenuLabel =
     SETTINGS_SUBMENUS.find((submenu) => submenu.key === selectedSettingsSubmenu)?.label ?? 'Settings'
   const activeSettingsSubmenuValues = settingsMenuValues[selectedSettingsSubmenu] ?? []
@@ -2331,6 +2490,7 @@ function App() {
   }
 
   const resetDbState = () => {
+    const defaultDateRange = getCurrentMonthDateRange()
     dbGenerationRef.current += 1
     transactionsPageRequestId.current += 1
     setTransactionsRefresh(null)
@@ -2359,16 +2519,17 @@ function App() {
     setSettingsSearchInput('')
     setDescriptionFilterInput('')
     setAppliedDescriptionFilter('')
-    setFromDateInput('')
-    setToDateInput('')
-    setAppliedFromDate('')
-    setAppliedToDate('')
+    setFromDateInput(defaultDateRange.from)
+    setToDateInput(defaultDateRange.to)
+    setAppliedFromDate(defaultDateRange.from)
+    setAppliedToDate(defaultDateRange.to)
     if (transactionsPeriodDateTimerRef.current !== null) {
       clearTimeout(transactionsPeriodDateTimerRef.current)
       transactionsPeriodDateTimerRef.current = null
     }
     pendingTransactionsPeriodDateRef.current = null
-    setTransactionsPeriodMode(null)
+    setTransactionsPeriodMode('month')
+    setTransactionsPeriodCursor(getPeriodCursorForDateRange(defaultDateRange.from))
     setSumTrValueBase(0)
     setSumTrValueRef(0)
     setTransactionsOffset(0)
@@ -2642,11 +2803,9 @@ function App() {
       transactionsPeriodDateTimerRef.current = null
     }
     pendingTransactionsPeriodDateRef.current = null
-    setTransactionsPeriodMode(null)
-    const [periodYear, periodMonth, periodDay] = fromDate.split('-').map(Number)
-    if (periodYear && periodMonth && periodDay) {
-      setTransactionsPeriodCursor({ year: periodYear, month: periodMonth - 1, day: periodDay })
-    }
+    const periodMode = getPeriodModeForDateRange(fromDate, toDate)
+    setTransactionsPeriodMode(periodMode)
+    setTransactionsPeriodCursor(getPeriodCursorForDateRange(fromDate))
     setSelectedTrType(type)
     setSelectedTrEvent(eventName || 'all')
     setSelectedAccount('all')
@@ -2683,7 +2842,7 @@ function App() {
         transactionsCategoryFilter: category,
         transactionsDescriptionFilter: undefined,
         transactionsFromDate: fromDate || undefined,
-        transactionsToDate: fromDate ? toDate || undefined : undefined,
+        transactionsToDate: toDate || undefined,
         transactionsSortColumn: sortColumn,
         transactionsSortDirection: sortDirection,
       }, canApply)
@@ -3010,11 +3169,6 @@ function App() {
     const nextFromDate = fromDateValue.trim()
     const nextToDate = toDateValue.trim()
 
-    if (!nextFromDate) {
-      setDbError('Selecteaza cel putin data From pentru filtrul de data.')
-      return
-    }
-
     if (nextToDate && nextFromDate > nextToDate) {
       setDbError('Data From trebuie sa fie mai mica sau egala cu data To.')
       return
@@ -3037,7 +3191,7 @@ function App() {
         transactionsAccountFilter: activeAccountFilter,
         transactionsCategoryFilter: activeCategoryFilter,
         transactionsDescriptionFilter: activeDescriptionFilter,
-        transactionsFromDate: nextFromDate,
+        transactionsFromDate: nextFromDate || undefined,
         transactionsToDate: nextToDate || undefined,
         transactionsSortColumn: sortColumn,
         transactionsSortDirection: sortDirection,
@@ -3147,6 +3301,20 @@ function App() {
       clearTimeout(transactionsPeriodDateTimerRef.current)
       transactionsPeriodDateTimerRef.current = null
     }
+  }
+
+  const synchronizeDateRange = (from: string, to: string) => {
+    clearTransactionsPeriodDateTimer()
+    pendingTransactionsPeriodDateRef.current = null
+    setFromDateInput(from)
+    setToDateInput(to)
+    setAppliedFromDate(from)
+    setAppliedToDate(to)
+    const mode = getPeriodModeForDateRange(from, to)
+    setTransactionsPeriodMode(mode === 'day' ? null : mode)
+    setTransactionsPeriodCursor(getPeriodCursorForDateRange(from))
+    const requestId = ++transactionsRefreshId.current
+    setTransactionsRefresh({ id: requestId, firstPage: true })
   }
 
   const commitPendingTransactionsPeriodDate = () => {
@@ -3555,7 +3723,7 @@ function App() {
   }
 
   return (
-    <div className='finance-app' style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
+    <div className={`finance-app${activeMenu === 'tranzactii' ? ' finance-app--transactions' : ''}`} style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <h1 className='finance-title' style={{ margin: 0 }}>
           {activeMenu === 'new-note' && editingTransactionId !== null ? 'Update Note' : MENU_TITLES[activeMenu]}
@@ -3859,7 +4027,7 @@ function App() {
                 {!isMeterIndex && (
                   <CurrencyConversionPreview
                     amount={newNoteValue}
-                    day={newNoteDate}
+                    day={conversionDate}
                     fixerKey={fixerKey}
                     transactionCurrencies={transactionCurrencies}
                     ready={ratesReady}
@@ -3941,7 +4109,7 @@ function App() {
                     </div>
                     <CurrencyConversionPreview
                       amount={newNoteAccountValue}
-                      day={newNoteDate}
+                      day={conversionDate}
                       fixerKey={fixerKey}
                       transactionCurrencies={transactionCurrencies}
                       ready={ratesReady}
@@ -4064,13 +4232,22 @@ function App() {
               ...settingsMenuValues.events.filter((entry) => entry.boEnabled && entry.name).map((entry) => entry.name),
             ])].sort((a, b) => a.localeCompare(b))}
             currencies={currencies}
+            fromDate={appliedFromDate}
+            toDate={appliedToDate}
+            onDateRangeChange={synchronizeDateRange}
             onBarClick={(type, category, fromDate, toDate, eventName) => {
               void openTransactionsFromExpenses(type, category, fromDate, toDate, eventName)
             }}
           />
         )}
         {activeMenu === 'meters' && (
-          <MetersWidget isRemote={isRemoteSource} meters={settingsMenuValues.meters} />
+          <MetersWidget
+            isRemote={isRemoteSource}
+            meters={settingsMenuValues.meters}
+            fromDate={appliedFromDate}
+            toDate={appliedToDate}
+            onDateRangeChange={synchronizeDateRange}
+          />
         )}
         {activeMenu === 'comenzi' && (
           <div style={{ display: 'grid', gap: '12px' }}>
@@ -4617,6 +4794,19 @@ function App() {
             {transactionsRows.length > 0 && (
               <>
                 <div className='finance-mobile-cards'>
+                  <article className='finance-mobile-card transactions-mobile-total'>
+                    <strong>Total</strong>
+                    <div className='transactions-mobile-total__values'>
+                      <div>
+                        <span>{currencies.base}{remotePageMeta?.sumBaseScope === 'page' ? ' (pagina)' : ''}</span>
+                        <strong>{TRANSACTION_AMOUNT_FORMATTER.format(sumTrValueBase)}</strong>
+                      </div>
+                      <div>
+                        <span>{currencies.ref}{remotePageMeta?.sumRefScope === 'page' ? ' (pagina)' : ''}</span>
+                        <strong>{TRANSACTION_AMOUNT_FORMATTER.format(sumTrValueRef)}</strong>
+                      </div>
+                    </div>
+                  </article>
                   {transactionDisplayRows.map((row, rowIndex) => (
                     <article key={`txn-mobile-${rowIndex}`} className='finance-mobile-card'>
                       <div className='finance-mobile-card-grid'>
@@ -4702,8 +4892,8 @@ function App() {
                               </div>
                               {columnName === 'Value' && (
                                 <div style={{ fontSize: '11px', color: '#666', marginTop: '2px', lineHeight: 1.2 }}>
-                                  <div>{VALUE_SUM_FORMATTER.format(sumTrValueBase)} {currencies.base}{remotePageMeta?.sumBaseScope === 'page' ? ' (pagina)' : ''}</div>
-                                  <div>{VALUE_SUM_FORMATTER.format(sumTrValueRef)} {currencies.ref}{remotePageMeta?.sumRefScope === 'page' ? ' (pagina)' : ''}</div>
+                                  <div>{TRANSACTION_AMOUNT_FORMATTER.format(sumTrValueBase)} {currencies.base}{remotePageMeta?.sumBaseScope === 'page' ? ' (pagina)' : ''}</div>
+                                  <div>{TRANSACTION_AMOUNT_FORMATTER.format(sumTrValueRef)} {currencies.ref}{remotePageMeta?.sumRefScope === 'page' ? ' (pagina)' : ''}</div>
                                 </div>
                               )}
                             </button>

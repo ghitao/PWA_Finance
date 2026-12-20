@@ -44,6 +44,12 @@
   box-sizing: border-box;
 }
 
+@media (min-width: 769px) {
+  #root:has(.finance-app--transactions) {
+    width: min(1440px, 100%);
+  }
+}
+
 body {
   margin: 0;
   background: #fff;
@@ -443,6 +449,129 @@ code {
     background: var(--card-row-bg-even);
   }
 
+  .meters-mobile-card {
+    position: relative;
+    padding: 12px 54px 12px 12px;
+  }
+
+  .meters-mobile-card__header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .meters-mobile-card__badge {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border: 1px solid #2563eb;
+    border-radius: 10px;
+    background: #bfdbfe;
+    color: #1d4ed8;
+    font-weight: 700;
+  }
+
+  .meters-mobile-card__meter {
+    display: grid;
+    min-width: 0;
+    gap: 3px;
+    color: var(--text-h);
+  }
+
+  .meters-mobile-card__meter strong {
+    overflow-wrap: anywhere;
+  }
+
+  .meters-mobile-card__meter span {
+    color: var(--text);
+    font-size: 13px;
+  }
+
+  .meters-mobile-card__index {
+    color: var(--text-h);
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .meters-mobile-card__note {
+    margin: 8px 0 0 50px;
+    color: var(--text);
+    font-size: 14px;
+    overflow-wrap: anywhere;
+  }
+
+  .meters-mobile-card__metrics {
+    display: grid;
+    gap: 5px;
+    margin-top: 10px;
+  }
+
+  .meters-mobile-card__metrics > div {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    text-align: right;
+  }
+
+  .meters-mobile-card__metrics span {
+    color: var(--text);
+    font-size: 14px;
+  }
+
+  .meters-mobile-card__metrics strong {
+    color: var(--text-h);
+    overflow-wrap: anywhere;
+  }
+
+  .meters-mobile-card__actions {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    grid-column: auto;
+    grid-row: auto;
+    justify-self: auto;
+    align-self: auto;
+  }
+
+  .meters-mobile-total > strong {
+    display: block;
+    color: var(--text-h);
+    text-align: left;
+  }
+
+  .transactions-mobile-total > strong {
+    display: block;
+    color: var(--text-h);
+    text-align: left;
+  }
+
+  .transactions-mobile-total__values {
+    display: grid;
+    gap: 5px;
+    margin-top: 10px;
+  }
+
+  .transactions-mobile-total__values > div {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+  }
+
+  .transactions-mobile-total__values span {
+    color: var(--text);
+    font-size: 14px;
+  }
+
+  .transactions-mobile-total__values strong {
+    color: var(--text-h);
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
   .finance-mobile-card-grid {
     display: grid;
     grid-template-columns: auto 1fr auto;
@@ -819,7 +948,7 @@ code {
 .monthly-bar__fill--income { background: #86efac; }
 .monthly-bar__fill--expense { background: #fca5a5; }
 .monthly-bar__fill--budget { background: #93c5fd; }
-.monthly-bar__fill--saved { background: #c6b3eb; }
+.monthly-bar__fill--saved { background: #86efac; }
 .monthly-bar--ref .monthly-bar__fill { opacity: 0.7; }
 .monthly-bar__value { position: relative; display: flex; align-items: center; height: 100%; padding: 0 8px; font-size: 13px; color: #111; }
 

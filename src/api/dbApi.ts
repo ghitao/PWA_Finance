@@ -1211,6 +1211,33 @@ function buildTransactionsPreview(
   }
 }
 
+async function sumFilteredTransactions(request: Omit<GetItemsRequest, 'page' | 'limit'>): Promise<{ base: number; ref: number }> {
+  let base = 0
+  let ref = 0
+  const limit = DB_API_MAX_LIMIT
+
+  for (let page = 1; ; page += 1) {
+    const result = await loadRemoteTransactions({
+      ...request,
+      page,
+      limit,
+      sumBy: ['trValueBase', 'trValueRef'],
+    })
+    for (const row of result.rows) {
+      base += toNumber(getField(row, 'trValueBase', 'trValue_Base'))
+      ref += toNumber(getField(row, 'trValueRef', 'trValue_Ref'))
+    }
+
+    if (result.totalPages !== undefined ? page >= result.totalPages
+      : result.totalRows !== undefined ? page * limit >= result.totalRows
+        : result.rows.length < limit) {
+      break
+    }
+  }
+
+  return { base, ref }
+}
+
 // ---------- dashboard: monthly totals ----------
 
 export type MonthlyTotalsKey = 'income' | 'expense' | 'budget'
@@ -1365,6 +1392,13 @@ export async function inspectRemoteDb(options: InspectLocalSqliteOptions = {}): 
     page,
     sumBy: ['trValueBase', 'trValueRef'],
   })
+  let sumBaseTotal = currentPage.sumTotals?.trValueBase
+  let sumRefTotal = currentPage.sumTotals?.trValueRef
+  if (sumBaseTotal === undefined || sumRefTotal === undefined) {
+    const filteredSums = await sumFilteredTransactions(baseRequest)
+    sumBaseTotal ??= filteredSums.base
+    sumRefTotal ??= filteredSums.ref
+  }
 
   let hasMore: boolean
   if (currentPage.totalPages !== undefined) {
@@ -1387,8 +1421,8 @@ export async function inspectRemoteDb(options: InspectLocalSqliteOptions = {}): 
       orderedBy: options.transactionsSortColumn === 'value' ? 'value' : 'date',
       hasMore,
       totalRows: currentPage.totalRows,
-      sumBaseTotal: currentPage.sumTotals?.trValueBase,
-      sumRefTotal: currentPage.sumTotals?.trValueRef,
+      sumBaseTotal,
+      sumRefTotal,
     },
     {
       availableTrTypes: distinctSorted([...cache.availableTrTypes]),
