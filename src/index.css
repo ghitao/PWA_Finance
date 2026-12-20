@@ -105,6 +105,12 @@ code {
   font-size: clamp(0.9rem, 2.9vw, 1rem);
 }
 
+.app-version {
+  color: var(--text);
+  font-size: 0.78rem;
+  text-align: right;
+}
+
 /* iOS can fade/override disabled button text; force explicit readable colors. */
 .finance-panel button {
   color: #111;
@@ -142,7 +148,7 @@ code {
 
 .desktop-actions-menu {
   position: fixed;
-  z-index: 1000;
+  z-index: 1200;
   box-sizing: border-box;
   width: 160px;
   padding: 4px;

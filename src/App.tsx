@@ -16,8 +16,13 @@ import {
   getYearlyTotals,
   getStoredDbApiKey,
   getMeterReadings,
+  getMeterTariffs,
+  getApplicableMeterTariff,
   updateMeterReading,
   deleteMeterReading,
+  addMeterTariff,
+  updateMeterTariff,
+  deleteMeterTariff,
   inspectRemoteDb,
   addMeterReading,
   reloadRemoteSettings,
@@ -33,6 +38,7 @@ import {
   type MonthlyTotals,
   type MonthlyTotalsKey,
   type MeterReading,
+  type MeterTariff,
 } from './api/dbApi'
 
 type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'meters' | 'setari' | 'new-note' | 'fixer-log'
@@ -63,6 +69,8 @@ const VALUE_SUM_FORMATTER = new Intl.NumberFormat('ro-RO', {
   maximumFractionDigits: 2,
 })
 const METER_INDEX_FORMATTER = new Intl.NumberFormat('ro-RO', { maximumFractionDigits: 6 })
+const BUILD_DATE_FORMATTER = new Intl.DateTimeFormat('ro-RO', { dateStyle: 'medium', timeStyle: 'short' })
+const APP_BUILD_DATE = new Date(__BUILD_DATE__)
 const TRANSACTION_AMOUNT_FORMATTER = new Intl.NumberFormat('ro-RO', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
@@ -141,16 +149,23 @@ function meterSubtypeFromCurrency(currency: string, currentSubtype: string): str
   return undefined
 }
 
-function DesktopActionsMenu({ label, onEdit, onCopy, onDelete }: {
+function DesktopActionsMenu({ label, onEdit, onCopy, onDelete, onTariffs, includeCopy = true }: {
   label: string
   onEdit?: () => void
   onCopy?: () => void
   onDelete?: () => void
+  onTariffs?: () => void
+  includeCopy?: boolean
 }) {
   const [position, setPosition] = useState<{ top: number; left: number } | null>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const hasUnavailableActions = !onEdit || !onCopy || !onDelete
+  const hasUnavailableActions = !onEdit || !onDelete || (includeCopy && !onCopy)
+  const actions = [
+    ['Edit', onEdit],
+    ...(includeCopy ? [['Copy', onCopy] as const] : []),
+    ['Delete', onDelete],
+  ] as const
 
   useEffect(() => {
     if (!position) return
@@ -181,7 +196,7 @@ function DesktopActionsMenu({ label, onEdit, onCopy, onDelete }: {
     if (position) return setPosition(null)
     const rect = triggerRef.current?.getBoundingClientRect()
     if (!rect) return
-    const menuHeight = hasUnavailableActions ? 176 : 144
+    const menuHeight = (actions.length + (onTariffs ? 1 : 0)) * 44 + 12 + (hasUnavailableActions ? 32 : 0)
     setPosition({
       left: Math.max(8, Math.min(rect.right - 160, window.innerWidth - 168)),
       top: Math.max(8, Math.min(rect.bottom, window.innerHeight - menuHeight - 8)),
@@ -193,9 +208,10 @@ function DesktopActionsMenu({ label, onEdit, onCopy, onDelete }: {
       <button ref={triggerRef} type='button' className='desktop-actions-trigger' aria-label={label} aria-haspopup='true' aria-expanded={Boolean(position)} onClick={toggle}>⋮</button>
       {position && createPortal(
         <div ref={menuRef} className='desktop-actions-menu' role='group' aria-label={label} style={{ top: position.top, left: position.left }}>
-          {([['Edit', onEdit], ['Copy', onCopy], ['Delete', onDelete]] as const).map(([name, action]) => (
+          {actions.map(([name, action]) => (
             <button key={name} type='button' disabled={!action} onClick={() => { setPosition(null); action?.() }}>{name}</button>
           ))}
+          {onTariffs && <button type='button' onClick={() => { setPosition(null); onTariffs() }}>Tariffs</button>}
           {hasUnavailableActions && <div className='desktop-actions-notice'>Unele actiuni nu sunt disponibile</div>}
         </div>, document.body,
       )}
@@ -1128,6 +1144,11 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
     readings: MeterReading[]
     error: string
   } | null>(null)
+  const [tariffResult, setTariffResult] = useState<{
+    meterId: string
+    tariffs: MeterTariff[]
+    error: string
+  } | null>(null)
   const [refreshVersion, setRefreshVersion] = useState(0)
   const [readingDraft, setReadingDraft] = useState<{
     id: number | null
@@ -1151,10 +1172,26 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
     })
     return () => { cancelled = true }
   }, [isRemote, activeMeterId, refreshVersion])
+  useEffect(() => {
+    if (!isRemote || !activeMeterId) return
+    let cancelled = false
+    getMeterTariffs(Number(activeMeterId)).then((result) => {
+      if (!cancelled) setTariffResult({ meterId: activeMeterId, tariffs: result, error: '' })
+    }).catch((requestError: unknown) => {
+      if (!cancelled) {
+        setTariffResult({ meterId: activeMeterId, tariffs: [], error: toErrorMessage(requestError) })
+      }
+    })
+    return () => { cancelled = true }
+  }, [isRemote, activeMeterId, refreshVersion])
   const currentReadingResult = readingResult?.meterId === activeMeterId ? readingResult : null
   const readings = currentReadingResult?.readings ?? []
   const error = currentReadingResult?.error ?? ''
   const isLoading = currentReadingResult === null
+  const currentTariffResult = tariffResult?.meterId === activeMeterId ? tariffResult : null
+  const tariffs = currentTariffResult?.tariffs ?? []
+  const tariffError = currentTariffResult?.error ?? ''
+  const tariffsLoading = currentTariffResult === null
 
   const openReadingEditor = (reading: MeterReading, mode: 'edit' | 'copy') => {
     setActionError('')
@@ -1270,10 +1307,10 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
         <p className='monthly-widget__note'>Nu exista citiri pentru acest meter.</p>
       ) : (
         <div className='finance-table-wrap' style={{ overflowX: 'auto' }}>
-          <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '620px', width: '100%' }}>
+          <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '700px', width: '100%' }}>
             <thead>
               <tr>
-                {['Date', 'Index', 'Consumption', 'Note'].map((column) => (
+                {['Date', 'Index', 'Consumption', 'Cost', 'Note'].map((column) => (
                   <th key={column} className='finance-table-th' style={{ textAlign: 'left', borderBottom: '1px solid #ddd', padding: '8px' }}>
                     {column}
                   </th>
@@ -1285,6 +1322,8 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
               {readings.map((reading, index) => {
                 const previousReading = readings[index + 1]
                 const consumption = previousReading ? reading.meter_index - previousReading.meter_index : null
+                const tariff = getApplicableMeterTariff(tariffs, reading.reading_date)
+                const cost = consumption !== null && tariff ? consumption * tariff.price_per_unit : null
                 return (
                   <tr key={reading.id} className='finance-table-row'>
                     <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
@@ -1295,6 +1334,9 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
                     </td>
                     <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
                       {consumption === null ? '-' : `${METER_INDEX_FORMATTER.format(consumption)} ${selectedMeter?.currency || ''}`}
+                    </td>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
+                      {consumption === null ? '-' : tariffsLoading ? '...' : cost === null ? '-' : `${VALUE_SUM_FORMATTER.format(cost)} ${tariff?.currency_code ?? ''}`}
                     </td>
                     <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px' }}>
                       {reading.note || '-'}
@@ -1314,6 +1356,7 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
           </table>
         </div>
       )}
+      {tariffError && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>Nu s-au putut incarca tarifele: {tariffError}</p>}
       {readingDraft && (
         <div className='settings-edit-overlay' role='presentation' onMouseDown={(event) => {
           if (event.target === event.currentTarget && !isSaving) setReadingDraft(null)
@@ -1354,6 +1397,191 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
           </form>
         </div>
       )}
+    </div>
+  )
+}
+
+function MeterTariffsDialog({ meter, onClose }: { meter: SettingsMenuEntry; onClose: () => void }) {
+  const [result, setResult] = useState<{ tariffs: MeterTariff[]; error: string } | null>(null)
+  const [refreshVersion, setRefreshVersion] = useState(0)
+  const [draft, setDraft] = useState<{ id: number | null; validFrom: string; price: string; currency: string; note: string } | null>(null)
+  const [isSaving, setIsSaving] = useState(false)
+  const [error, setError] = useState('')
+  const meterId = meter.id
+
+  useEffect(() => {
+    if (!meterId) return
+    let cancelled = false
+    getMeterTariffs(meterId).then((tariffs) => {
+      if (!cancelled) setResult({ tariffs, error: '' })
+    }).catch((requestError: unknown) => {
+      if (!cancelled) setResult({ tariffs: [], error: toErrorMessage(requestError) })
+    })
+    return () => { cancelled = true }
+  }, [meterId, refreshVersion])
+
+  const tariffs = result?.tariffs ?? []
+  const isLoading = result === null
+
+  const createTariff = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!draft || isSaving || !meterId) return
+    const price = parseAmount(draft.price)
+    if (price === null || price < 0) {
+      setError('Introdu un pret valid, egal sau mai mare ca 0.')
+      return
+    }
+    const dateParts = draft.validFrom.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+    if (!dateParts) {
+      setError('Alege o data valida.')
+      return
+    }
+    const validFrom = new Date(Number(dateParts[1]), Number(dateParts[2]) - 1, Number(dateParts[3]))
+    if (getLocalDateInputValueFromDate(validFrom) !== draft.validFrom) {
+      setError('Alege o data valida.')
+      return
+    }
+    const currencyCode = draft.currency.trim().toUpperCase()
+    if (!currencyCode) {
+      setError('Moneda tarifului nu poate fi goala.')
+      return
+    }
+    if (tariffs.some((tariff) => tariff.id !== draft.id && tariff.valid_from === validFrom.getTime())) {
+      setError('Exista deja un tarif pentru aceasta data.')
+      return
+    }
+    setIsSaving(true)
+    setError('')
+    try {
+      const fields = {
+        meter_id: String(meterId),
+        valid_from: String(validFrom.getTime()),
+        price_per_unit: serializeAmount(price),
+        currency_code: currencyCode,
+        note: draft.note.trim(),
+      }
+      if (draft.id === null) await addMeterTariff(fields)
+      else await updateMeterTariff(draft.id, fields)
+      setDraft(null)
+      setRefreshVersion((version) => version + 1)
+    } catch (requestError) {
+      setError(toErrorMessage(requestError))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  const removeTariff = async (tariff: MeterTariff) => {
+    if (isSaving || !window.confirm(`Delete tariff from ${DATE_ONLY_FORMATTER.format(new Date(tariff.valid_from))}?`)) return
+    setIsSaving(true)
+    setError('')
+    try {
+      await deleteMeterTariff(tariff.id)
+      setRefreshVersion((version) => version + 1)
+    } catch (requestError) {
+      setError(toErrorMessage(requestError))
+    } finally {
+      setIsSaving(false)
+    }
+  }
+
+  const editTariff = (tariff: MeterTariff) => {
+    setError('')
+    setDraft({
+      id: tariff.id,
+      validFrom: getLocalDateInputValueFromDate(new Date(tariff.valid_from)),
+      price: String(tariff.price_per_unit),
+      currency: tariff.currency_code,
+      note: tariff.note,
+    })
+  }
+
+  return (
+    <div className='settings-edit-overlay' role='presentation' onMouseDown={(event) => {
+      if (event.target === event.currentTarget && !isSaving) onClose()
+    }}>
+      <div className='settings-edit-dialog' role='dialog' aria-modal='true' aria-labelledby='meter-tariffs-title'>
+        <h2 id='meter-tariffs-title'>Tariffs — {meter.name}</h2>
+        {result?.error && <p role='alert' className='settings-edit-error'>{result.error}</p>}
+        {isLoading ? (
+          <p role='status'>Loading tariffs...</p>
+        ) : tariffs.length === 0 ? (
+          <p>Nu exista tarife pentru acest meter.</p>
+        ) : (
+          <div className='finance-table-wrap' style={{ overflowX: 'auto' }}>
+            <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '520px', width: '100%' }}>
+              <thead>
+                <tr>
+                  {['Valid from', `Price / ${meter.currency || 'unit'}`, 'Note'].map((column) => (
+                    <th key={column} className='finance-table-th' style={{ textAlign: 'left', borderBottom: '1px solid #ddd', padding: '8px' }}>
+                      {column}
+                    </th>
+                  ))}
+                  <th aria-label='Actions' className='finance-table-th' style={{ borderBottom: '1px solid #ddd', padding: '8px' }} />
+                </tr>
+              </thead>
+              <tbody>
+                {tariffs.map((tariff) => (
+                  <tr key={tariff.id} className='finance-table-row'>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
+                      {DATE_ONLY_FORMATTER.format(new Date(tariff.valid_from))}
+                    </td>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
+                      {METER_INDEX_FORMATTER.format(tariff.price_per_unit)} {tariff.currency_code}
+                    </td>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px' }}>
+                      {tariff.note || '-'}
+                    </td>
+                    <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', textAlign: 'right' }}>
+                      <DesktopActionsMenu
+                        label={`Actions for meter tariff ${tariff.id}`}
+                        includeCopy={false}
+                        onEdit={() => editTariff(tariff)}
+                        onDelete={() => void removeTariff(tariff)}
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {error && <p role='alert' className='settings-edit-error'>{error}</p>}
+        {!draft ? (
+          <div className='settings-edit-actions'>
+            <button type='button' onClick={() => { setError(''); setDraft({ id: null, validFrom: getLocalDateInputValue(), price: '', currency: 'EUR', note: '' }) }}>New tariff</button>
+            <button type='button' onClick={onClose}>Close</button>
+          </div>
+        ) : (
+          <form style={{ display: 'grid', gap: '14px' }} onSubmit={(event) => void createTariff(event)}>
+            <h3 style={{ margin: 0 }}>{draft.id === null ? 'New tariff' : 'Edit tariff'}</h3>
+            <label>
+              <span>Valid from</span>
+              <input type='date' value={draft.validFrom} onChange={(event) => setDraft((current) => current && ({ ...current, validFrom: event.target.value }))} required />
+            </label>
+            <label>
+              <span>Price per {meter.currency || 'unit'}</span>
+              <NoteAmountInput
+                label='Tariff price'
+                value={draft.price}
+                onChange={(event) => setDraft((current) => current && ({ ...current, price: event.target.value }))}
+              />
+            </label>
+            <label>
+              <span>Currency</span>
+              <input value={draft.currency} onChange={(event) => setDraft((current) => current && ({ ...current, currency: event.target.value }))} required />
+            </label>
+            <label>
+              <span>Note</span>
+              <textarea rows={3} value={draft.note} onChange={(event) => setDraft((current) => current && ({ ...current, note: event.target.value }))} />
+            </label>
+            <div className='settings-edit-actions'>
+              <button type='submit' disabled={isSaving}>{isSaving ? 'Saving...' : draft.id === null ? 'Save tariff' : 'Update tariff'}</button>
+              <button type='button' onClick={() => { setDraft(null); setError('') }} disabled={isSaving}>Cancel</button>
+            </div>
+          </form>
+        )}
+      </div>
     </div>
   )
 }
@@ -1493,6 +1721,7 @@ function App() {
   const [settingsSaveError, setSettingsSaveError] = useState('')
   const [isSettingsSaving, setIsSettingsSaving] = useState(false)
   const [editingSetting, setEditingSetting] = useState<{ mode: 'edit' | 'copy'; id: number | null; originalType: SettingsSubmenuKey; originalSubType: string; currency: string; boEnabled: boolean } | null>(null)
+  const [meterTariffsTarget, setMeterTariffsTarget] = useState<SettingsMenuEntry | null>(null)
   const [pendingSettingDelete, setPendingSettingDelete] = useState<{ id: number; name: string } | null>(null)
   const [settingsDeleteError, setSettingsDeleteError] = useState('')
   const [settingsEditDraft, setSettingsEditDraft] = useState({ name: '', description: '', type: 'accounts' as SettingsSubmenuKey, subType: '', currency: '' })
@@ -2978,6 +3207,15 @@ function App() {
     setEditingSetting({ mode, id: mode === 'edit' ? entry.id! : null, originalType: currentType, originalSubType: entry.subType, currency: entry.currency, boEnabled: entry.boEnabled })
   }
 
+  const openMeterTariffs = (entry: SettingsMenuEntry) => {
+    if (!isRemoteSource || selectedSettingsSubmenu !== 'meters' || entry.id === undefined || !Number.isSafeInteger(entry.id) || entry.id <= 0) {
+      setSettingsSaveError('Tarifele sunt disponibile doar pentru meters remote cu ID valid.')
+      return
+    }
+    setSettingsSaveError('')
+    setMeterTariffsTarget(entry)
+  }
+
   const openSettingDelete = (entry: SettingsMenuEntry) => {
     const matches = Object.values(settingsMenuValues).flat().filter((item) => item.id === entry.id)
     if (!isRemoteSource || entry.id === undefined || !Number.isSafeInteger(entry.id) || matches.length !== 1) {
@@ -3664,6 +3902,9 @@ function App() {
               currencies={currencies}
             />
             <LatestCurrenciesWidget isRemote={isRemoteSource} file={selectedDbFile} generation={dbGeneration} />
+            <div className='app-version'>
+              v{__APP_VERSION__} · Build {BUILD_DATE_FORMATTER.format(APP_BUILD_DATE)} · Commit {__GIT_COMMIT__}{__GIT_DIRTY__ ? ' *' : ''}
+            </div>
           </div>
         )}
         {activeMenu === 'expenses' && (
@@ -4517,6 +4758,12 @@ function App() {
                                 event.currentTarget.closest('details')?.removeAttribute('open')
                                 openSettingDelete(value)
                               }}>Delete</button>
+                              {selectedSettingsSubmenu === 'meters' && (
+                                <button type='button' disabled={!isRemoteSource || value.id === undefined} onClick={(event) => {
+                                  event.currentTarget.closest('details')?.removeAttribute('open')
+                                  openMeterTariffs(value)
+                                }}>Tariffs</button>
+                              )}
                               <div className='settings-mobile-actions__notice'>Copy nu este disponibil</div>
                             </div>
                           </details>
@@ -4617,6 +4864,7 @@ function App() {
                                 onEdit={isRemoteSource && value.id !== undefined ? () => openSettingsEdit(value, selectedSettingsSubmenu) : undefined}
                                 onCopy={isRemoteSource ? () => openSettingsEdit(value, selectedSettingsSubmenu, 'copy') : undefined}
                                 onDelete={isRemoteSource && value.id !== undefined ? () => openSettingDelete(value) : undefined}
+                                onTariffs={isRemoteSource && selectedSettingsSubmenu === 'meters' && value.id !== undefined ? () => openMeterTariffs(value) : undefined}
                               />
                             </td>
                           </tr>
@@ -4628,6 +4876,9 @@ function App() {
               )}
             </div>
           </div>
+        )}
+        {meterTariffsTarget && (
+          <MeterTariffsDialog meter={meterTariffsTarget} onClose={() => setMeterTariffsTarget(null)} />
         )}
         {editingSetting && (
           <div className='settings-edit-overlay' role='presentation' onMouseDown={(event) => {

@@ -553,11 +553,141 @@ export type MeterReading = {
   note: string
 }
 
-export async function getMeterReadings(meterId: number): Promise<MeterReading[]> {
+export type MeterTariff = {
+  id: number
+  meter_id: number
+  valid_from: number
+  price_per_unit: number
+  currency_code: string
+  note: string
+}
+
+export type MeterTariffFields = {
+  meter_id: string
+  valid_from: string
+  price_per_unit: string
+  currency_code: string
+  note: string
+}
+
+export function getApplicableMeterTariff(tariffs: MeterTariff[], readingDate: number): MeterTariff | undefined {
+  return tariffs.reduce<MeterTariff | undefined>((latest, tariff) =>
+    tariff.valid_from <= readingDate && (!latest || tariff.valid_from > latest.valid_from) ? tariff : latest,
+  undefined)
+}
+
+function validateMeterTariffFields(fields: MeterTariffFields): MeterTariffFields {
+  const meterId = Number(fields.meter_id)
+  const validFrom = Number(fields.valid_from)
+  const pricePerUnit = Number(fields.price_per_unit)
+  const currencyCode = fields.currency_code.trim().toUpperCase()
+  if (!Number.isSafeInteger(meterId) || meterId <= 0) throw new Error('Meterul nu are un ID valid.')
+  if (!Number.isSafeInteger(validFrom) || validFrom <= 0) throw new Error('Data tarifului nu este valida.')
+  if (!fields.price_per_unit.trim() || !Number.isFinite(pricePerUnit) || pricePerUnit < 0) {
+    throw new Error('Pretul trebuie sa fie egal sau mai mare ca 0.')
+  }
+  if (!currencyCode) throw new Error('Moneda tarifului nu poate fi goala.')
+  return { ...fields, currency_code: currencyCode, note: fields.note.trim() }
+}
+
+export async function getMeterTariffs(meterId: number): Promise<MeterTariff[]> {
   if (!Number.isSafeInteger(meterId) || meterId <= 0) throw new Error('Meterul nu are un ID valid.')
   const rows = await getAllItems({
-    table: 'meter_readings',
+    table: 'meter_tariffs',
     filters: { meter_id: String(meterId) },
+    orderBy: 'valid_from',
+    orderDir: 'DESC',
+  })
+  return rows.map((row) => {
+    const id = toOptionalNumber(getField(row, 'id'))
+    const rowMeterId = toOptionalNumber(getField(row, 'meter_id'))
+    const validFrom = toOptionalNumber(getField(row, 'valid_from'))
+    const pricePerUnit = toOptionalNumber(getField(row, 'price_per_unit'))
+    const currencyCode = toText(getField(row, 'currency_code')).trim().toUpperCase()
+    if (!Number.isSafeInteger(id) || !id || !Number.isSafeInteger(rowMeterId) || rowMeterId !== meterId ||
+      !Number.isSafeInteger(validFrom) || !validFrom || pricePerUnit === undefined || pricePerUnit < 0 ||
+      !currencyCode) {
+      throw new Error('Tabela meter_tariffs contine un tarif invalid.')
+    }
+    return {
+      id,
+      meter_id: rowMeterId,
+      valid_from: validFrom,
+      price_per_unit: pricePerUnit,
+      currency_code: currencyCode,
+      note: toText(getField(row, 'note')),
+    }
+  }).sort((left, right) => right.valid_from - left.valid_from || right.id - left.id)
+}
+
+export async function addMeterTariff(fields: MeterTariffFields): Promise<void> {
+  const normalizedFields = validateMeterTariffFields(fields)
+  const meterId = Number(normalizedFields.meter_id)
+  const validFrom = Number(normalizedFields.valid_from)
+  const pricePerUnit = Number(normalizedFields.price_per_unit)
+  const currencyCode = normalizedFields.currency_code
+
+  const previousTariffs = (await getMeterTariffs(meterId)).filter((tariff) =>
+    tariff.valid_from === validFrom &&
+    tariff.price_per_unit === pricePerUnit &&
+    tariff.currency_code === currencyCode,
+  )
+  const previousIds = new Set(previousTariffs.map((tariff) => tariff.id))
+  try {
+    await writeTransaction(
+      { action: 'addItem', table: 'meter_tariffs', fields: normalizedFields },
+      'Tariful nu a fost salvat',
+      false,
+    )
+  } catch (writeError) {
+    try {
+      const verifiedTariffs = await getMeterTariffs(meterId)
+      const wasSaved = verifiedTariffs.some((tariff) =>
+        !previousIds.has(tariff.id) &&
+        tariff.valid_from === validFrom &&
+        tariff.price_per_unit === pricePerUnit &&
+        tariff.currency_code === currencyCode,
+      )
+      if (wasSaved) return
+    } catch (verificationError) {
+      const writeMessage = writeError instanceof Error ? writeError.message : String(writeError)
+      const verificationMessage = verificationError instanceof Error ? verificationError.message : String(verificationError)
+      throw new Error(`${writeMessage}. Nu s-a putut verifica daca tariful a fost salvat: ${verificationMessage}`)
+    }
+    throw writeError
+  }
+}
+
+export async function updateMeterTariff(id: number, fields: MeterTariffFields): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Tariful nu are un ID valid.')
+  const normalizedFields = validateMeterTariffFields(fields)
+  await writeTransaction(
+    { action: 'updateItem', table: 'meter_tariffs', id, fields: normalizedFields },
+    'Tariful nu a fost actualizat',
+    false,
+  )
+}
+
+export async function deleteMeterTariff(id: number): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Tariful nu are un ID valid.')
+  await writeTransaction(
+    { action: 'deleteItem', table: 'meter_tariffs', id },
+    'Tariful nu a fost sters',
+    false,
+  )
+}
+
+export async function getMeterReadings(meterId: number, readingDate?: number): Promise<MeterReading[]> {
+  if (!Number.isSafeInteger(meterId) || meterId <= 0) throw new Error('Meterul nu are un ID valid.')
+  if (readingDate !== undefined && (!Number.isSafeInteger(readingDate) || readingDate <= 0)) {
+    throw new Error('Data citirii nu este valida.')
+  }
+  const rows = await getAllItems({
+    table: 'meter_readings',
+    filters: {
+      meter_id: String(meterId),
+      ...(readingDate !== undefined ? { reading_date: String(readingDate) } : {}),
+    },
     orderBy: 'reading_date',
     orderDir: 'DESC',
   })
@@ -665,13 +795,36 @@ function validateMeterReadingFields(fields: MeterReadingFields): void {
   if (!Number.isFinite(meterIndex) || meterIndex < 0) throw new Error('Indexul meterului nu este valid.')
 }
 
-export function addMeterReading(fields: MeterReadingFields): Promise<void> {
+export async function addMeterReading(fields: MeterReadingFields): Promise<void> {
   validateMeterReadingFields(fields)
-  return writeTransaction(
-    { action: 'addItem', table: 'meter_readings', fields },
-    'Citirea meterului nu a fost salvata',
-    false,
-  )
+  const meterId = Number(fields.meter_id)
+  const readingDate = Number(fields.reading_date)
+  const meterIndex = Number(fields.meter_index)
+  const matchingReadings = (await getMeterReadings(meterId, readingDate))
+    .filter((reading) => reading.meter_index === meterIndex && reading.note === fields.note)
+  const previousIds = new Set(matchingReadings.map((reading) => reading.id))
+  try {
+    await writeTransaction(
+      { action: 'addItem', table: 'meter_readings', fields },
+      'Citirea meterului nu a fost salvata',
+      false,
+    )
+  } catch (writeError) {
+    try {
+      const verifiedReadings = await getMeterReadings(meterId, readingDate)
+      const wasSaved = verifiedReadings.some((reading) =>
+        !previousIds.has(reading.id) &&
+        reading.meter_index === meterIndex &&
+        reading.note === fields.note,
+      )
+      if (wasSaved) return
+    } catch (verificationError) {
+      const writeMessage = writeError instanceof Error ? writeError.message : String(writeError)
+      const verificationMessage = verificationError instanceof Error ? verificationError.message : String(verificationError)
+      throw new Error(`${writeMessage}. Nu s-a putut verifica daca citirea a fost salvata: ${verificationMessage}`)
+    }
+    throw writeError
+  }
 }
 
 export async function updateMeterReading(id: number, fields: MeterReadingFields): Promise<void> {

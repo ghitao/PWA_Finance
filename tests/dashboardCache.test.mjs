@@ -120,6 +120,32 @@ test('stores meter readings in meter_readings without invalidating finance data'
   })
 })
 
+test('confirms a meter reading when the write response is unconfirmed but it was persisted', async () => {
+  let callCount = 0
+  globalThis.fetch = async () => {
+    callCount += 1
+    if (callCount === 1) return json({ ok: true, data: [] })
+    if (callCount === 2) return json({ ok: false })
+    return json({
+      ok: true,
+      data: [{
+        id: 21,
+        meter_id: 42,
+        reading_date: 1797724800000,
+        meter_index: 1234.5,
+        note: 'Morning reading',
+      }],
+    })
+  }
+  await assert.doesNotReject(api.addMeterReading({
+    meter_id: '42',
+    reading_date: '1797724800000',
+    meter_index: '1234.5',
+    note: 'Morning reading',
+  }))
+  assert.equal(callCount, 3)
+})
+
 test('loads meter readings by meter id in newest-first order', async () => {
   let request
   globalThis.fetch = async (_url, options) => {
@@ -178,6 +204,90 @@ test('updates and deletes a meter reading in meter_readings', async () => {
     { action: 'updateItem', table: 'meter_readings', id: 8, fields },
     { action: 'deleteItem', table: 'meter_readings', id: 8 },
   ])
+})
+
+test('loads and creates meter tariffs in meter_tariffs', async () => {
+  const requests = []
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body)
+    requests.push(request)
+    if (request.action === 'getItems') {
+      return json({
+        ok: true,
+        data: [{
+          id: 5,
+          meter_id: 42,
+          valid_from: 1797724800000,
+          price_per_unit: 2.1,
+          currency_code: 'EUR',
+          note: 'Summer rate',
+        }],
+      })
+    }
+    return json({ ok: true })
+  }
+  assert.deepEqual(await api.getMeterTariffs(42), [{
+    id: 5,
+    meter_id: 42,
+    valid_from: 1797724800000,
+    price_per_unit: 2.1,
+    currency_code: 'EUR',
+    note: 'Summer rate',
+  }])
+  await api.addMeterTariff({
+    meter_id: '42',
+    valid_from: '1797724800000',
+    price_per_unit: '2.1',
+    currency_code: 'eur',
+    note: 'Summer rate',
+  })
+  assert.deepEqual(requests[2], {
+    action: 'addItem',
+    table: 'meter_tariffs',
+    fields: {
+      meter_id: '42',
+      valid_from: '1797724800000',
+      price_per_unit: '2.1',
+      currency_code: 'EUR',
+      note: 'Summer rate',
+    },
+  })
+})
+
+test('updates and deletes a meter tariff in meter_tariffs', async () => {
+  const requests = []
+  globalThis.fetch = async (_url, options) => {
+    requests.push(JSON.parse(options.body))
+    return json({ ok: true })
+  }
+  const fields = {
+    meter_id: '42',
+    valid_from: '1797724800000',
+    price_per_unit: '2.1',
+    currency_code: 'eur',
+    note: 'Summer rate',
+  }
+  await api.updateMeterTariff(5, fields)
+  await api.deleteMeterTariff(5)
+  assert.deepEqual(requests, [
+    {
+      action: 'updateItem',
+      table: 'meter_tariffs',
+      id: 5,
+      fields: { ...fields, currency_code: 'EUR' },
+    },
+    { action: 'deleteItem', table: 'meter_tariffs', id: 5 },
+  ])
+})
+
+test('selects the most recent tariff effective by the meter reading date', () => {
+  const tariffs = [
+    { id: 3, valid_from: 300, price_per_unit: 2.3 },
+    { id: 2, valid_from: 200, price_per_unit: 2.1 },
+    { id: 1, valid_from: 100, price_per_unit: 2 },
+  ]
+  assert.equal(api.getApplicableMeterTariff(tariffs, 250).id, 2)
+  assert.equal(api.getApplicableMeterTariff(tariffs, 50), undefined)
 })
 
 test('requests expense totals grouped by destination from the server', async () => {
