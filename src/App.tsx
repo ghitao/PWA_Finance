@@ -1542,9 +1542,6 @@ function MetersWidget({ isRemote, meters, fromDate, toDate, onDateRangeChange }:
               <details
                 className='finance-mobile-actions meters-mobile-card__actions'
                 name='meter-reading-actions'
-                onBlur={(event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
-                }}
                 onKeyDown={(event) => {
                   if (event.key === 'Escape') {
                     event.currentTarget.open = false
@@ -2101,14 +2098,14 @@ function App() {
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
   const sqliteInputRef = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
-    const closeTransactionMenusOutside = (event: PointerEvent) => {
-      if (event.target instanceof Element && event.target.closest('.transaction-mobile-actions')) return
-      document.querySelectorAll<HTMLDetailsElement>('.transaction-mobile-actions[open]').forEach((menu) => {
+    const closeMobileActionMenusOutside = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest('.finance-mobile-actions')) return
+      document.querySelectorAll<HTMLDetailsElement>('.finance-mobile-actions[open]').forEach((menu) => {
         menu.open = false
       })
     }
-    document.addEventListener('pointerdown', closeTransactionMenusOutside)
-    return () => document.removeEventListener('pointerdown', closeTransactionMenusOutside)
+    document.addEventListener('pointerdown', closeMobileActionMenusOutside)
+    return () => document.removeEventListener('pointerdown', closeMobileActionMenusOutside)
   }, [])
   const hasTransactionsTable = dbTables.some((tableName) => tableName.toLowerCase() === 'transactions')
   const hasDbSource = isRemoteSource || selectedDbFile !== null
@@ -5090,9 +5087,6 @@ function App() {
                           <details
                             className='finance-mobile-actions settings-mobile-actions'
                             name='setting-actions'
-                            onBlur={(event) => {
-                              if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
-                            }}
                             onKeyDown={(event) => {
                               if (event.key === 'Escape') {
                                 event.currentTarget.open = false
