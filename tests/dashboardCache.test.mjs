@@ -290,6 +290,29 @@ test('selects the most recent tariff effective by the meter reading date', () =>
   assert.equal(api.getApplicableMeterTariff(tariffs, 50), undefined)
 })
 
+test('totals meter consumption and cost using each interval reading date', () => {
+  const readings = [{
+    id: 3, meter_id: 42, reading_date: 300, meter_index: 140, note: '',
+  }, {
+    id: 2, meter_id: 42, reading_date: 200, meter_index: 120, note: '',
+  }, {
+    id: 1, meter_id: 42, reading_date: 100, meter_index: 100, note: '',
+  }]
+  const tariffs = [{
+    id: 2, meter_id: 42, valid_from: 250, price_per_unit: 2.1, currency_code: 'EUR', note: '',
+  }, {
+    id: 1, meter_id: 42, valid_from: 150, price_per_unit: 2, currency_code: 'EUR', note: '',
+  }]
+  const totals = api.calculateMeterReadingCosts(readings, tariffs)
+  assert.equal(totals.totalConsumption, 40)
+  assert.deepEqual(totals.totalCostByCurrency, [{ currencyCode: 'EUR', amount: 82 }])
+  assert.equal(totals.intervalCount, 2)
+  assert.equal(totals.pricedIntervalCount, 2)
+  const partiallyPriced = api.calculateMeterReadingCosts(readings, tariffs.slice(0, 1))
+  assert.deepEqual(partiallyPriced.totalCostByCurrency, [{ currencyCode: 'EUR', amount: 42 }])
+  assert.equal(partiallyPriced.pricedIntervalCount, 1)
+})
+
 test('requests expense totals grouped by destination from the server', async () => {
   const calls = []
   globalThis.fetch = async (_url, options) => {

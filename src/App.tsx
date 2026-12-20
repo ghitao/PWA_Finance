@@ -17,7 +17,7 @@ import {
   getStoredDbApiKey,
   getMeterReadings,
   getMeterTariffs,
-  getApplicableMeterTariff,
+  calculateMeterReadingCosts,
   updateMeterReading,
   deleteMeterReading,
   addMeterTariff,
@@ -1159,6 +1159,16 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
   const [isSaving, setIsSaving] = useState(false)
   const [actionError, setActionError] = useState('')
   const [actionMessage, setActionMessage] = useState('')
+  const [fromDateInput, setFromDateInput] = useState('')
+  const [toDateInput, setToDateInput] = useState('')
+  const [appliedFromDate, setAppliedFromDate] = useState('')
+  const [appliedToDate, setAppliedToDate] = useState('')
+  const [dateFilterError, setDateFilterError] = useState('')
+  const [periodMode, setPeriodMode] = useState<'year' | 'month' | null>(null)
+  const [periodCursor, setPeriodCursor] = useState(() => {
+    const now = new Date()
+    return { year: now.getFullYear(), month: now.getMonth() }
+  })
 
   useEffect(() => {
     if (!isRemote || !activeMeterId) return
@@ -1192,6 +1202,91 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
   const tariffs = currentTariffResult?.tariffs ?? []
   const tariffError = currentTariffResult?.error ?? ''
   const tariffsLoading = currentTariffResult === null
+  const readingCostSummary = calculateMeterReadingCosts(readings, tariffs)
+  const filteredReadingRows = readingCostSummary.rows.filter(({ reading }) => {
+    const date = getLocalDateInputValueFromDate(new Date(reading.reading_date))
+    return (!appliedFromDate || date >= appliedFromDate) && (!appliedToDate || date <= appliedToDate)
+  })
+  const intervalRows = filteredReadingRows.filter((row) => row.consumption !== null)
+  const totalConsumption = intervalRows.reduce((total, row) => total + (row.consumption ?? 0), 0)
+  const pricedIntervalCount = intervalRows.filter((row) => row.cost !== null).length
+  const totalCostByCurrency = new Map<string, number>()
+  for (const row of intervalRows) {
+    if (row.cost !== null && row.tariff) {
+      totalCostByCurrency.set(
+        row.tariff.currency_code,
+        (totalCostByCurrency.get(row.tariff.currency_code) ?? 0) + row.cost,
+      )
+    }
+  }
+  const totalCost = intervalRows.length === 0 ? '-'
+    : tariffsLoading ? '...'
+      : totalCostByCurrency.size === 0 ? '-'
+        : [...totalCostByCurrency.entries()]
+        .map(([currencyCode, amount]) => `${VALUE_SUM_FORMATTER.format(amount)} ${currencyCode}`)
+        .join(' + ') + (pricedIntervalCount < intervalRows.length ? ' (partial)' : '')
+
+  const applyPeriod = (cursor: { year: number; month: number }, mode: 'year' | 'month') => {
+    const from = getLocalDateInputValueFromDate(mode === 'year'
+      ? new Date(cursor.year, 0, 1)
+      : new Date(cursor.year, cursor.month, 1))
+    const to = getLocalDateInputValueFromDate(mode === 'year'
+      ? new Date(cursor.year, 11, 31)
+      : new Date(cursor.year, cursor.month + 1, 0))
+    setPeriodCursor(cursor)
+    setPeriodMode(mode)
+    setFromDateInput(from)
+    setToDateInput(to)
+    setAppliedFromDate(from)
+    setAppliedToDate(to)
+    setDateFilterError('')
+  }
+
+  const applyDateRange = () => {
+    if (fromDateInput && !/^\d{4}-\d{2}-\d{2}$/.test(fromDateInput)) {
+      setDateFilterError('Alege o data de inceput valida.')
+      return
+    }
+    if (toDateInput && !/^\d{4}-\d{2}-\d{2}$/.test(toDateInput)) {
+      setDateFilterError('Alege o data de sfarsit valida.')
+      return
+    }
+    if (fromDateInput && toDateInput && fromDateInput > toDateInput) {
+      setDateFilterError('Data de inceput trebuie sa fie inaintea datei de sfarsit.')
+      return
+    }
+    setAppliedFromDate(fromDateInput)
+    setAppliedToDate(toDateInput)
+    setPeriodMode(null)
+    setDateFilterError('')
+  }
+
+  const resetDateRange = () => {
+    setFromDateInput('')
+    setToDateInput('')
+    setAppliedFromDate('')
+    setAppliedToDate('')
+    setPeriodMode(null)
+    const now = new Date()
+    setPeriodCursor({ year: now.getFullYear(), month: now.getMonth() })
+    setDateFilterError('')
+  }
+
+  const togglePeriodMode = (mode: 'year' | 'month') => {
+    if (periodMode === mode) {
+      setPeriodMode(null)
+      return
+    }
+    applyPeriod(periodCursor, mode)
+  }
+
+  const shiftPeriod = (delta: number) => {
+    if (!periodMode) return
+    const shifted = periodMode === 'year'
+      ? new Date(periodCursor.year + delta, 0, 1)
+      : new Date(periodCursor.year, periodCursor.month + delta, 1)
+    applyPeriod({ year: shifted.getFullYear(), month: shifted.getMonth() }, periodMode)
+  }
 
   const openReadingEditor = (reading: MeterReading, mode: 'edit' | 'copy') => {
     setActionError('')
@@ -1297,14 +1392,56 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
           ))}
         </select>
       </label>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: '8px' }}>
+        <label style={{ display: 'grid', gap: '4px' }}>
+          <span>From</span>
+          <input type='date' aria-label='From date' value={fromDateInput} onChange={(event) => {
+            const value = event.target.value
+            setFromDateInput(value)
+            setPeriodMode(null)
+            setDateFilterError('')
+            const [year, month] = value.split('-').map(Number)
+            if (year && month) setPeriodCursor({ year, month: month - 1 })
+          }} />
+        </label>
+        <label style={{ display: 'grid', gap: '4px' }}>
+          <span>To</span>
+          <input type='date' aria-label='To date' value={toDateInput} onChange={(event) => {
+            setToDateInput(event.target.value)
+            setPeriodMode(null)
+            setDateFilterError('')
+          }} />
+        </label>
+        <button type='button' onClick={applyDateRange} style={{ padding: '8px 12px' }}>Apply</button>
+        <button type='button' onClick={resetDateRange} style={{ padding: '8px 12px' }}>Reset</button>
+        {(['year', 'month'] as const).map((mode) => (
+          <button
+            key={mode}
+            type='button'
+            aria-pressed={periodMode === mode}
+            onClick={() => togglePeriodMode(mode)}
+            style={{
+              padding: '8px 12px',
+              border: '1px solid #9bbcf5',
+              borderRadius: '6px',
+              background: periodMode === mode ? '#dceafe' : '#fff',
+            }}
+          >
+            {mode === 'year' ? 'Year' : 'Month'}
+          </button>
+        ))}
+        <button type='button' onClick={() => shiftPeriod(-1)} disabled={!periodMode} style={{ padding: '8px 12px' }}>Prev</button>
+        <button type='button' onClick={() => shiftPeriod(1)} disabled={!periodMode} style={{ padding: '8px 12px' }}>Next</button>
+      </div>
+      {dateFilterError && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{dateFilterError}</p>}
       {actionError && !readingDraft && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{actionError}</p>}
       {actionMessage && <p role='status' className='monthly-widget__note'>{actionMessage}</p>}
       {error ? (
         <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{error}</p>
       ) : isLoading ? (
         <p role='status' className='monthly-widget__note'>Loading meter readings...</p>
-      ) : readings.length === 0 ? (
-        <p className='monthly-widget__note'>Nu exista citiri pentru acest meter.</p>
+      ) : filteredReadingRows.length === 0 ? (
+        <p className='monthly-widget__note'>{appliedFromDate || appliedToDate ? 'Nu exista citiri in perioada selectata.' : 'Nu exista citiri pentru acest meter.'}</p>
       ) : (
         <div className='finance-table-wrap' style={{ overflowX: 'auto' }}>
           <table className='finance-table' style={{ borderCollapse: 'collapse', minWidth: '700px', width: '100%' }}>
@@ -1319,11 +1456,7 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
               </tr>
             </thead>
             <tbody>
-              {readings.map((reading, index) => {
-                const previousReading = readings[index + 1]
-                const consumption = previousReading ? reading.meter_index - previousReading.meter_index : null
-                const tariff = getApplicableMeterTariff(tariffs, reading.reading_date)
-                const cost = consumption !== null && tariff ? consumption * tariff.price_per_unit : null
+              {filteredReadingRows.map(({ reading, consumption, cost, tariff }) => {
                 return (
                   <tr key={reading.id} className='finance-table-row'>
                     <td className='finance-table-td' style={{ borderBottom: '1px solid #f0f0f0', padding: '8px', whiteSpace: 'nowrap' }}>
@@ -1353,6 +1486,19 @@ function MetersWidget({ isRemote, meters }: { isRemote: boolean; meters: Setting
                 )
               })}
             </tbody>
+            <tfoot>
+              <tr>
+                <td colSpan={2} className='finance-table-td' style={{ borderTop: '2px solid #ddd', padding: '8px', fontWeight: 700 }}>Total</td>
+                <td className='finance-table-td' style={{ borderTop: '2px solid #ddd', padding: '8px', whiteSpace: 'nowrap', fontWeight: 700 }}>
+                  {intervalRows.length === 0 ? '-' : `${METER_INDEX_FORMATTER.format(totalConsumption)} ${selectedMeter?.currency || ''}`}
+                </td>
+                <td className='finance-table-td' style={{ borderTop: '2px solid #ddd', padding: '8px', whiteSpace: 'nowrap', fontWeight: 700 }}>
+                  {totalCost}
+                </td>
+                <td className='finance-table-td' style={{ borderTop: '2px solid #ddd', padding: '8px' }} />
+                <td className='finance-table-td' style={{ borderTop: '2px solid #ddd', padding: '8px' }} />
+              </tr>
+            </tfoot>
           </table>
         </div>
       )}

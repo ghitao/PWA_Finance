@@ -576,6 +576,53 @@ export function getApplicableMeterTariff(tariffs: MeterTariff[], readingDate: nu
   undefined)
 }
 
+export type MeterReadingCostRow = {
+  reading: MeterReading
+  consumption: number | null
+  cost: number | null
+  tariff: MeterTariff | undefined
+}
+
+export type MeterReadingCostSummary = {
+  rows: MeterReadingCostRow[]
+  totalConsumption: number | null
+  totalCostByCurrency: { currencyCode: string; amount: number }[]
+  intervalCount: number
+  pricedIntervalCount: number
+}
+
+export function calculateMeterReadingCosts(
+  readings: MeterReading[],
+  tariffs: MeterTariff[],
+): MeterReadingCostSummary {
+  let totalConsumption = 0
+  let intervalCount = 0
+  let pricedIntervalCount = 0
+  const costTotals = new Map<string, number>()
+  const rows = readings.map((reading, index): MeterReadingCostRow => {
+    const previousReading = readings[index + 1]
+    const consumption = previousReading ? reading.meter_index - previousReading.meter_index : null
+    const tariff = getApplicableMeterTariff(tariffs, reading.reading_date)
+    const cost = consumption !== null && tariff ? consumption * tariff.price_per_unit : null
+    if (consumption !== null) {
+      totalConsumption += consumption
+      intervalCount += 1
+    }
+    if (cost !== null && tariff) {
+      pricedIntervalCount += 1
+      costTotals.set(tariff.currency_code, (costTotals.get(tariff.currency_code) ?? 0) + cost)
+    }
+    return { reading, consumption, cost, tariff }
+  })
+  return {
+    rows,
+    totalConsumption: intervalCount > 0 ? totalConsumption : null,
+    totalCostByCurrency: [...costTotals].map(([currencyCode, amount]) => ({ currencyCode, amount })),
+    intervalCount,
+    pricedIntervalCount,
+  }
+}
+
 function validateMeterTariffFields(fields: MeterTariffFields): MeterTariffFields {
   const meterId = Number(fields.meter_id)
   const validFrom = Number(fields.valid_from)
