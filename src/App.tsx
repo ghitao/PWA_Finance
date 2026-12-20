@@ -662,13 +662,14 @@ function AccountsWidget({ isRemote, accountNames, currencies }: { isRemote: bool
     </div>
   )
 }
-function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, eventNames, currencies }: {
+function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, eventNames, currencies, onBarClick }: {
   isRemote: boolean
   file: File | null
   generation: number
   includeAssetExpenses: boolean
   eventNames: string[]
   currencies: CurrencyLabels
+  onBarClick: (type: 'EXPENSE' | 'BUDGET', category: string, fromDate: string, toDate: string, event: string) => void
 }) {
   const [totals, setTotals] = useState<Array<{
     name: string
@@ -981,7 +982,23 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
                 <div key={item.name} className='monthly-row'>
                   <div className='monthly-row__label'>{item.name}</div>
                   <div className='monthly-row__bars'>
-                    <div className='monthly-bar'>
+                    <div
+                      className='monthly-bar'
+                      role='button'
+                      tabIndex={isLoading ? -1 : 0}
+                      aria-label={`View ${item.name} expenses transactions`}
+                      aria-disabled={isLoading}
+                      onClick={() => {
+                        if (!isLoading) onBarClick('EXPENSE', item.name, appliedFromDate, appliedToDate, eventFilter)
+                      }}
+                      onKeyDown={(event) => {
+                        if (!isLoading && (event.key === 'Enter' || event.key === ' ')) {
+                          event.preventDefault()
+                          onBarClick('EXPENSE', item.name, appliedFromDate, appliedToDate, eventFilter)
+                        }
+                      }}
+                      style={{ cursor: isLoading ? 'default' : 'pointer' }}
+                    >
                       <div
                         className='monthly-bar__fill monthly-bar__fill--expense'
                         style={{ width: `${(item.selectedExpenseValue / maxValue) * 100}%` }}
@@ -990,7 +1007,23 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
                         Expenses: {VALUE_SUM_FORMATTER.format(item.selectedExpenseValue)} {pieCurrencyCode}
                       </span>
                     </div>
-                    <div className='monthly-bar'>
+                    <div
+                      className='monthly-bar'
+                      role='button'
+                      tabIndex={isLoading ? -1 : 0}
+                      aria-label={`View ${item.name} budget transactions`}
+                      aria-disabled={isLoading}
+                      onClick={() => {
+                        if (!isLoading) onBarClick('BUDGET', item.name, appliedFromDate, appliedToDate, eventFilter)
+                      }}
+                      onKeyDown={(event) => {
+                        if (!isLoading && (event.key === 'Enter' || event.key === ' ')) {
+                          event.preventDefault()
+                          onBarClick('BUDGET', item.name, appliedFromDate, appliedToDate, eventFilter)
+                        }
+                      }}
+                      style={{ cursor: isLoading ? 'default' : 'pointer' }}
+                    >
                       <div
                         className='monthly-bar__fill monthly-bar__fill--budget'
                         style={{ width: `${(item.selectedBudgetValue / maxValue) * 100}%` }}
@@ -1478,6 +1511,16 @@ function App() {
   const [toDateInput, setToDateInput] = useState('')
   const [appliedFromDate, setAppliedFromDate] = useState('')
   const [appliedToDate, setAppliedToDate] = useState('')
+  const [transactionsPeriodMode, setTransactionsPeriodMode] = useState<'day' | 'month' | 'year' | null>(null)
+  const [transactionsPeriodCursor, setTransactionsPeriodCursor] = useState(() => {
+    const now = new Date()
+    return { year: now.getFullYear(), month: now.getMonth(), day: now.getDate() }
+  })
+  const pendingTransactionsPeriodDateRef = useRef<string | null>(null)
+  const transactionsPeriodDateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (transactionsPeriodDateTimerRef.current !== null) clearTimeout(transactionsPeriodDateTimerRef.current)
+  }, [])
   const [sumTrValueBase, setSumTrValueBase] = useState(0)
   const [sumTrValueRef, setSumTrValueRef] = useState(0)
   const [sortColumn, setSortColumn] = useState<SortColumn>('date')
@@ -1945,6 +1988,12 @@ function App() {
     setToDateInput('')
     setAppliedFromDate('')
     setAppliedToDate('')
+    if (transactionsPeriodDateTimerRef.current !== null) {
+      clearTimeout(transactionsPeriodDateTimerRef.current)
+      transactionsPeriodDateTimerRef.current = null
+    }
+    pendingTransactionsPeriodDateRef.current = null
+    setTransactionsPeriodMode(null)
     setSumTrValueBase(0)
     setSumTrValueRef(0)
     setTransactionsOffset(0)
@@ -2198,6 +2247,88 @@ function App() {
     } catch {
       if (canApply()) setDbError('Nu s-a putut incarca pagina de tranzactii.')
       return false
+    } finally {
+      if (generation === dbGenerationRef.current && requestId === transactionsPageRequestId.current) setIsTransactionsLoading(false)
+    }
+  }
+
+  const openTransactionsFromExpenses = async (
+    type: 'EXPENSE' | 'BUDGET',
+    category: string,
+    fromDate: string,
+    toDate: string,
+    eventName: string,
+  ) => {
+    setActiveMenu('tranzactii')
+    setIsCommandsOpen(false)
+    setTransactionsRefresh(null)
+    if (transactionsPeriodDateTimerRef.current !== null) {
+      clearTimeout(transactionsPeriodDateTimerRef.current)
+      transactionsPeriodDateTimerRef.current = null
+    }
+    pendingTransactionsPeriodDateRef.current = null
+    setTransactionsPeriodMode(null)
+    const [periodYear, periodMonth, periodDay] = fromDate.split('-').map(Number)
+    if (periodYear && periodMonth && periodDay) {
+      setTransactionsPeriodCursor({ year: periodYear, month: periodMonth - 1, day: periodDay })
+    }
+    setSelectedTrType(type)
+    setSelectedTrEvent(eventName || 'all')
+    setSelectedAccount('all')
+    setAvailableCategories((current) => [...new Set([...current, category])].sort((a, b) => a.localeCompare(b)))
+    if (eventName) {
+      setAvailableTrEvents((current) => [...new Set([...current, eventName])].sort((a, b) => a.localeCompare(b)))
+    }
+    setSelectedCategory(category)
+    setDescriptionFilterInput('')
+    setAppliedDescriptionFilter('')
+    setFromDateInput(fromDate)
+    setToDateInput(toDate)
+    setAppliedFromDate(fromDate)
+    setAppliedToDate(toDate)
+    setTransactionsOffset(0)
+
+    const requestId = ++transactionsPageRequestId.current
+    const generation = dbGenerationRef.current
+    const canApply = () => generation === dbGenerationRef.current && requestId === transactionsPageRequestId.current
+    if (!hasDbSource || !hasTransactionsTable) {
+      setDbError('Nu exista un tabel transactions disponibil pentru navigare.')
+      return
+    }
+
+    setIsTransactionsLoading(true)
+    setDbError('')
+    try {
+      const dbInfo = await inspectCurrentDb({
+        transactionsOffset: 0,
+        transactionsLimit: transactionsPageSize,
+        transactionsTypeFilter: type,
+        transactionsEventFilter: eventName || undefined,
+        transactionsAccountFilter: undefined,
+        transactionsCategoryFilter: category,
+        transactionsDescriptionFilter: undefined,
+        transactionsFromDate: fromDate || undefined,
+        transactionsToDate: fromDate ? toDate || undefined : undefined,
+        transactionsSortColumn: sortColumn,
+        transactionsSortDirection: sortDirection,
+      }, canApply)
+      if (!canApply()) return
+      setDbTables(dbInfo.tableNames)
+      setTransactionsColumns(dbInfo.latestTransactions?.columns ?? [])
+      setTransactionsRows(dbInfo.latestTransactions?.rows ?? [])
+      setTransactionsOrderedBy(dbInfo.latestTransactions?.orderedBy ?? '')
+      setAvailableTrTypes(dbInfo.latestTransactions?.availableTrTypes ?? [])
+      setAvailableTrEvents([...new Set([...(dbInfo.latestTransactions?.availableTrEvents ?? []), ...(eventName ? [eventName] : [])])]
+        .sort((a, b) => a.localeCompare(b)))
+      setAvailableAccounts(dbInfo.latestTransactions?.availableAccounts ?? [])
+      setAvailableCategories([...new Set([...(dbInfo.latestTransactions?.availableCategories ?? []), category])]
+        .sort((a, b) => a.localeCompare(b)))
+      setTransactionsOffset(dbInfo.latestTransactions?.offset ?? 0)
+      setTransactionsTotalRows(dbInfo.latestTransactions?.totalRows ?? 0)
+      setSumTrValueBase(dbInfo.latestTransactions?.sumTrValueBase ?? 0)
+      setSumTrValueRef(dbInfo.latestTransactions?.sumTrValueRef ?? 0)
+    } catch (requestError) {
+      if (canApply()) setDbError(`Nu s-au putut incarca tranzactiile: ${toErrorMessage(requestError)}`)
     } finally {
       if (generation === dbGenerationRef.current && requestId === transactionsPageRequestId.current) setIsTransactionsLoading(false)
     }
@@ -2487,13 +2618,22 @@ function App() {
     }
   }
 
-  const applyDateRangeFilter = async () => {
+  const applyDateRangeFilter = async (
+    fromDateValue = fromDateInput,
+    toDateValue = toDateInput,
+    keepPeriodMode = false,
+  ) => {
+    if (transactionsPeriodDateTimerRef.current !== null) {
+      clearTimeout(transactionsPeriodDateTimerRef.current)
+      transactionsPeriodDateTimerRef.current = null
+    }
+    pendingTransactionsPeriodDateRef.current = null
     if (!hasDbSource || !hasTransactionsTable) {
       return
     }
 
-    const nextFromDate = fromDateInput.trim()
-    const nextToDate = toDateInput.trim()
+    const nextFromDate = fromDateValue.trim()
+    const nextToDate = toDateValue.trim()
 
     if (!nextFromDate) {
       setDbError('Selecteaza cel putin data From pentru filtrul de data.')
@@ -2505,6 +2645,9 @@ function App() {
       return
     }
 
+    setFromDateInput(nextFromDate)
+    setToDateInput(nextToDate)
+    if (!keepPeriodMode) setTransactionsPeriodMode(null)
     setAppliedFromDate(nextFromDate)
     setAppliedToDate(nextToDate)
     setIsTransactionsLoading(true)
@@ -2545,6 +2688,12 @@ function App() {
   }
 
   const clearDateRangeFilter = async () => {
+    if (transactionsPeriodDateTimerRef.current !== null) {
+      clearTimeout(transactionsPeriodDateTimerRef.current)
+      transactionsPeriodDateTimerRef.current = null
+    }
+    pendingTransactionsPeriodDateRef.current = null
+    setTransactionsPeriodMode(null)
     setFromDateInput('')
     setToDateInput('')
     setAppliedFromDate('')
@@ -2589,6 +2738,96 @@ function App() {
     } finally {
       setIsTransactionsLoading(false)
     }
+  }
+
+  const applyTransactionsPeriodRange = (
+    cursor: { year: number; month: number; day: number },
+    mode: 'day' | 'month' | 'year',
+  ) => {
+    const from = getLocalDateInputValueFromDate(
+      mode === 'year' ? new Date(cursor.year, 0, 1)
+        : mode === 'month' ? new Date(cursor.year, cursor.month, 1)
+          : new Date(cursor.year, cursor.month, cursor.day),
+    )
+    const to = getLocalDateInputValueFromDate(
+      mode === 'year' ? new Date(cursor.year, 11, 31)
+        : mode === 'month' ? new Date(cursor.year, cursor.month + 1, 0)
+          : new Date(cursor.year, cursor.month, cursor.day),
+    )
+    setTransactionsPeriodCursor(cursor)
+    void applyDateRangeFilter(from, to, true)
+  }
+
+  const applyTransactionsPeriodForDate = (value: string) => {
+    const [year, month, day] = value.split('-').map(Number)
+    if (!year || !month || !day || !transactionsPeriodMode) return
+    const cursor = { year, month: month - 1, day }
+    setTransactionsPeriodCursor(cursor)
+    pendingTransactionsPeriodDateRef.current = null
+    applyTransactionsPeriodRange(cursor, transactionsPeriodMode)
+  }
+
+  const clearTransactionsPeriodDateTimer = () => {
+    if (transactionsPeriodDateTimerRef.current !== null) {
+      clearTimeout(transactionsPeriodDateTimerRef.current)
+      transactionsPeriodDateTimerRef.current = null
+    }
+  }
+
+  const commitPendingTransactionsPeriodDate = () => {
+    clearTransactionsPeriodDateTimer()
+    if (pendingTransactionsPeriodDateRef.current) {
+      applyTransactionsPeriodForDate(pendingTransactionsPeriodDateRef.current)
+    }
+  }
+
+  const handleTransactionsFromDateChange = (value: string) => {
+    setFromDateInput(value)
+    clearTransactionsPeriodDateTimer()
+    pendingTransactionsPeriodDateRef.current = null
+    if (transactionsPeriodMode && value) {
+      pendingTransactionsPeriodDateRef.current = value
+      transactionsPeriodDateTimerRef.current = setTimeout(() => {
+        if (pendingTransactionsPeriodDateRef.current === value) applyTransactionsPeriodForDate(value)
+      }, 150)
+      return
+    }
+    if (!value) {
+      setTransactionsPeriodMode(null)
+      return
+    }
+    const [year, month, day] = value.split('-').map(Number)
+    if (year && month && day) setTransactionsPeriodCursor({ year, month: month - 1, day })
+  }
+
+  const toggleTransactionsPeriodMode = (mode: 'day' | 'month' | 'year') => {
+    clearTransactionsPeriodDateTimer()
+    pendingTransactionsPeriodDateRef.current = null
+    if (transactionsPeriodMode === mode) {
+      setTransactionsPeriodMode(null)
+      return
+    }
+    setTransactionsPeriodMode(mode)
+    applyTransactionsPeriodRange(transactionsPeriodCursor, mode)
+  }
+
+  const shiftTransactionsPeriod = (delta: number) => {
+    if (!transactionsPeriodMode) return
+    const { year, month, day } = transactionsPeriodCursor
+    let shifted: Date
+    if (transactionsPeriodMode === 'day') {
+      shifted = new Date(year, month, day + delta)
+    } else {
+      const targetYear = transactionsPeriodMode === 'year' ? year + delta : year
+      const targetMonth = transactionsPeriodMode === 'month' ? month + delta : month
+      const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate()
+      shifted = new Date(targetYear, targetMonth, Math.min(day, lastDay))
+    }
+    applyTransactionsPeriodRange({
+      year: shifted.getFullYear(),
+      month: shifted.getMonth(),
+      day: shifted.getDate(),
+    }, transactionsPeriodMode)
   }
 
   const applySqlSort = async (nextSortColumn: SortColumn, nextSortDirection: SortDirection) => {
@@ -3438,6 +3677,9 @@ function App() {
               ...settingsMenuValues.events.filter((entry) => entry.boEnabled && entry.name).map((entry) => entry.name),
             ])].sort((a, b) => a.localeCompare(b))}
             currencies={currencies}
+            onBarClick={(type, category, fromDate, toDate, eventName) => {
+              void openTransactionsFromExpenses(type, category, fromDate, toDate, eventName)
+            }}
           />
         )}
         {activeMenu === 'meters' && (
@@ -3787,7 +4029,8 @@ function App() {
                   id='from-date-filter'
                   type='date'
                   value={fromDateInput}
-                  onChange={(event) => setFromDateInput(event.target.value)}
+                  onChange={(event) => handleTransactionsFromDateChange(event.target.value)}
+                  onBlur={commitPendingTransactionsPeriodDate}
                   disabled={isTransactionsLoading}
                   style={{
                     padding: '8px 10px',
@@ -3801,7 +4044,12 @@ function App() {
                   id='to-date-filter'
                   type='date'
                   value={toDateInput}
-                  onChange={(event) => setToDateInput(event.target.value)}
+                  onChange={(event) => {
+                    clearTransactionsPeriodDateTimer()
+                    pendingTransactionsPeriodDateRef.current = null
+                    setTransactionsPeriodMode(null)
+                    setToDateInput(event.target.value)
+                  }}
                   disabled={isTransactionsLoading}
                   style={{
                     padding: '8px 10px',
@@ -3847,6 +4095,45 @@ function App() {
                   }}
                 >
                   Reset data
+                </button>
+              </div>
+            )}
+
+            {dbFileName && hasTransactionsTable && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                {(['year', 'month', 'day'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type='button'
+                    aria-pressed={transactionsPeriodMode === mode}
+                    onClick={() => toggleTransactionsPeriodMode(mode)}
+                    disabled={isTransactionsLoading}
+                    style={{
+                      padding: '8px 12px',
+                      border: '1px solid #9bbcf5',
+                      borderRadius: '6px',
+                      background: transactionsPeriodMode === mode ? '#dceafe' : '#fff',
+                      cursor: isTransactionsLoading ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {mode[0].toUpperCase() + mode.slice(1)}
+                  </button>
+                ))}
+                <button
+                  type='button'
+                  onClick={() => shiftTransactionsPeriod(-1)}
+                  disabled={isTransactionsLoading || !transactionsPeriodMode}
+                  style={{ padding: '8px 12px' }}
+                >
+                  Prev
+                </button>
+                <button
+                  type='button'
+                  onClick={() => shiftTransactionsPeriod(1)}
+                  disabled={isTransactionsLoading || !transactionsPeriodMode}
+                  style={{ padding: '8px 12px' }}
+                >
+                  Next
                 </button>
               </div>
             )}
