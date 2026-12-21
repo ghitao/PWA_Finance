@@ -135,13 +135,15 @@ const SETTINGS_SUBTYPE_OPTIONS: Partial<Record<SettingsSubmenuKey, string[]>> = 
   accounts: ['cash', 'credit', 'debit', 'deposit'],
   incomes: ['active', 'passive'],
   fix: ['vehicle', 'property', 'furniture', 'household', 'electronics', 'jewelry', 'pension'],
-  meters: ['apa', 'gas', 'electricity', 'distance'],
+  meters: ['apa', 'gas', 'electricity', 'distance', 'Tarif de baza zilnic'],
 }
 const METER_CURRENCY_BY_SUBTYPE: Record<string, string> = {
   apa: 'm³',
   gas: 'm³',
   electricity: 'kWh',
   distance: 'km',
+  'Tarif de baza zilnic': 'day',
+  day: 'day',
 }
 
 function meterSubtypeFromCurrency(currency: string, currentSubtype: string): string | undefined {
@@ -151,6 +153,7 @@ function meterSubtypeFromCurrency(currency: string, currentSubtype: string): str
   }
   if (normalizedCurrency === 'kwh') return 'electricity'
   if (normalizedCurrency === 'km') return 'distance'
+  if (normalizedCurrency === 'day') return currentSubtype === 'day' ? 'day' : 'Tarif de baza zilnic'
   return undefined
 }
 
@@ -5253,23 +5256,6 @@ function App() {
                   {SETTINGS_SUBMENUS.map((submenu) => <option key={submenu.key} value={submenu.key}>{submenu.label}</option>)}
                 </select>
               </label>
-              {settingsEditDraft.type === 'meters' && (
-                <label>
-                  <span>Unit of measure (Currency)</span>
-                  <input
-                    value={settingsEditDraft.currency}
-                    onChange={(event) => setSettingsEditDraft((draft) => {
-                      const currency = event.target.value
-                      const subType = currency
-                        ? meterSubtypeFromCurrency(currency, draft.subType) ?? draft.subType
-                        : ''
-                      return { ...draft, currency, subType }
-                    })}
-                    placeholder='m³, kWh, km'
-                    required
-                  />
-                </label>
-              )}
               <label>
                 <span>subType</span>
                 {SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type] ? (
@@ -5289,6 +5275,23 @@ function App() {
                   <input value={settingsEditDraft.subType} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, subType: event.target.value }))} />
                 )}
               </label>
+              {settingsEditDraft.type === 'meters' && (
+                <label>
+                  <span>Unit of measure (Currency)</span>
+                  <input
+                    value={settingsEditDraft.currency}
+                    onChange={(event) => setSettingsEditDraft((draft) => {
+                      const currency = event.target.value
+                      const subType = currency
+                        ? meterSubtypeFromCurrency(currency, draft.subType) ?? draft.subType
+                        : ''
+                      return { ...draft, currency, subType }
+                    })}
+                    placeholder='m³, kWh, km, day'
+                    required
+                  />
+                </label>
+              )}
               <div className='settings-edit-actions'>
                 <button type='submit' disabled={isSettingsSaving}>{isSettingsSaving ? (editingSetting.mode === 'copy' ? 'Creating...' : 'Saving...') : editingSetting.mode === 'copy' ? 'Create' : 'Save'}</button>
                 <button type='button' onClick={() => setEditingSetting(null)} disabled={isSettingsSaving}>Cancel</button>
