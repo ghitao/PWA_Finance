@@ -34,6 +34,7 @@ import {
   addTransaction,
   updateTransaction,
   deleteTransaction,
+  getItems,
   type AccountTotal,
   type MonthlyTotals,
   type MonthlyTotalsKey,
@@ -46,7 +47,7 @@ declare const __BUILD_DATE__: string
 declare const __GIT_COMMIT__: string
 declare const __GIT_DIRTY__: boolean
 
-type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'meters' | 'setari' | 'new-note' | 'fixer-log'
+type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'meters' | 'setari' | 'new-note' | 'fixer-log' | 'history'
 const MENU_TITLES: Record<MenuItem, string> = {
   'new-note': 'New Note',
   dashboard: 'Dashboard',
@@ -56,6 +57,7 @@ const MENU_TITLES: Record<MenuItem, string> = {
   setari: 'Settings',
   comenzi: 'Commands',
   'fixer-log': 'FixerLog',
+  history: 'History',
 }
 type SortColumn = 'date' | 'value'
 type SortDirection = 'asc' | 'desc'
@@ -2099,6 +2101,11 @@ function App() {
     return explicitValue !== undefined ? ['true', '1', 'yes', 'da', 'on'].includes(explicitValue) : entry.boEnabled
   })
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
+  const [historyCategory, setHistoryCategory] = useState('')
+  const [historyPeriodType, setHistoryPeriodType] = useState<'monthly' | 'yearly'>('monthly')
+  const [historyItems, setHistoryItems] = useState<Record<string, unknown>[]>([])
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState('')
   const sqliteInputRef = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
     const closeMobileActionMenusOutside = (event: PointerEvent) => {
@@ -3889,6 +3896,23 @@ function App() {
 
               <button
                 onClick={() => {
+                  setActiveMenu('history')
+                  setIsCommandsOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: activeMenu === 'history' ? '#e8f0ff' : 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {MENU_TITLES.history}
+              </button>
+
+              <button
+                onClick={() => {
                   setActiveMenu('fixer-log')
                   setIsCommandsOpen(false)
                 }}
@@ -3936,6 +3960,126 @@ function App() {
           minHeight: '120px',
         }}
       >
+        {activeMenu === 'history' && (
+          <div style={{ display: 'grid', gap: '12px', maxWidth: '600px' }}>
+            <p style={{ margin: 0, color: '#444' }}>Select a category and period type:</p>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+              <label style={{ display: 'grid', gap: '6px' }}>
+                <span style={{ fontSize: '13px', color: '#555' }}>Category:</span>
+                <select
+                  aria-label='Category'
+                  value={historyCategory}
+                  onChange={async (event) => {
+                    const val = event.target.value
+                    setHistoryCategory(val)
+                    if (!val) {
+                      setHistoryItems([])
+                      setHistoryError('')
+                      return
+                    }
+                    if (!isRemoteSource) {
+                      setHistoryError('History query requires a remote API connection.')
+                      return
+                    }
+                    setHistoryLoading(true)
+                    setHistoryError('')
+                    try {
+                      const rows = await getItems({
+                        action: 'getItems',
+                        table: 'transactions',
+                        filters: { trDestination: val, trType: 'EXPENSE' },
+                        groupBy: historyPeriodType === 'monthly' ? 'year_month' : 'year',
+                        sumBy: ['trValueBase_Dest', 'trValueRef_Dest'],
+                        orderBy: historyPeriodType === 'monthly' ? 'year_month' : 'year',
+                        orderDir: 'DESC',
+                      } as any)
+                      setHistoryItems(rows)
+                    } catch (err: unknown) {
+                      setHistoryError(toErrorMessage(err))
+                      setHistoryItems([])
+                    } finally {
+                      setHistoryLoading(false)
+                    }
+                  }}
+                  style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
+                >
+                  <option value=''>Select category...</option>
+                  {settingsMenuValues.categories.map((cat) => (
+                    <option key={cat.id ?? cat.name} value={cat.name}>{cat.name}</option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ display: 'grid', gap: '6px' }}>
+                <span style={{ fontSize: '13px', color: '#555' }}>Period:</span>
+                <select
+                  aria-label='Period type'
+                  value={historyPeriodType}
+                  onChange={async (event) => {
+                    const pType = event.target.value as 'monthly' | 'yearly'
+                    setHistoryPeriodType(pType)
+                    if (!historyCategory) return
+                    if (!isRemoteSource) {
+                      setHistoryError('History query requires a remote API connection.')
+                      return
+                    }
+                    setHistoryLoading(true)
+                    setHistoryError('')
+                    try {
+                      const rows = await getItems({
+                        action: 'getItems',
+                        table: 'transactions',
+                        filters: { trDestination: historyCategory, trType: 'EXPENSE' },
+                        groupBy: pType === 'monthly' ? 'year_month' : 'year',
+                        sumBy: ['trValueBase_Dest', 'trValueRef_Dest'],
+                        orderBy: pType === 'monthly' ? 'year_month' : 'year',
+                        orderDir: 'DESC',
+                      } as any)
+                      setHistoryItems(rows)
+                    } catch (err: unknown) {
+                      setHistoryError(toErrorMessage(err))
+                      setHistoryItems([])
+                    } finally {
+                      setHistoryLoading(false)
+                    }
+                  }}
+                  style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
+                >
+                  <option value='monthly'>Monthly</option>
+                  <option value='yearly'>Yearly</option>
+                </select>
+              </label>
+            </div>
+            {historyLoading && <p style={{ margin: 0, color: '#666' }}>Loading history...</p>}
+            {historyError && <p role='alert' style={{ margin: 0, color: '#b42318' }}>{historyError}</p>}
+            {historyItems.length > 0 && (
+              <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: '8px' }}>
+                <thead>
+                  <tr style={{ background: '#f8f9fa', borderBottom: '1px solid #ddd' }}>
+                    <th style={{ padding: '8px', textAlign: 'left' }}>{historyPeriodType === 'monthly' ? 'Year-Month' : 'Year'}</th>
+                    <th style={{ padding: '8px', textAlign: 'right' }}>Base Dest</th>
+                    <th style={{ padding: '8px', textAlign: 'right' }}>Ref Dest</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {historyItems.map((item, idx) => (
+                    <tr key={idx} style={{ borderBottom: '1px solid #eee' }}>
+                      <td style={{ padding: '8px' }}>{String(item.year_month ?? item.year ?? item.YearMonth ?? item.Year ?? '')}</td>
+                      <td style={{ padding: '8px', textAlign: 'right' }}>
+                        {TRANSACTION_AMOUNT_FORMATTER.format(Number(item.trValueBase_Dest ?? item.sum_trValueBase_Dest ?? 0))}
+                      </td>
+                      <td style={{ padding: '8px', textAlign: 'right' }}>
+                        {TRANSACTION_AMOUNT_FORMATTER.format(Number(item.trValueRef_Dest ?? item.sum_trValueRef_Dest ?? 0))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {!historyLoading && historyCategory && historyItems.length === 0 && !historyError && (
+              <p style={{ margin: 0, color: '#666' }}>No transactions found for this category.</p>
+            )}
+          </div>
+        )}
         {activeMenu === 'fixer-log' && <FixerLogView />}
         {activeMenu === 'new-note' && (
           <div style={{ display: 'grid', gap: '16px', maxWidth: '480px' }}>
