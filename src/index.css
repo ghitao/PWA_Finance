@@ -917,14 +917,6 @@ code {
     flex: 0 0 auto;
   }
 
-  .settings-mobile-actions__notice {
-    padding: 4px 12px 8px;
-    color: #666;
-    font-size: 12px;
-    text-align: left;
-  }
-
-
   .settings-mobile-row-2 {
     font-size: 13px;
     line-height: 1.25;

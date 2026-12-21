@@ -5114,7 +5114,6 @@ function App() {
                                   openMeterTariffs(value)
                                 }}>Tariffs</button>
                               )}
-                              <div className='settings-mobile-actions__notice'>Copy nu este disponibil</div>
                             </div>
                           </details>
                         </div>
