@@ -668,7 +668,7 @@ type SankeyAmount = { base: number; ref: number }
 
 // History page: bar chart per month/year. Missing periods are filled with 0,
 // from the earliest received period up to the current one.
-function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate, toDate, show }: {
+function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate, toDate, show, onBarClick }: {
   items: Record<string, unknown>[]
   openingItems: Record<string, unknown>[]
   periodType: 'monthly' | 'yearly'
@@ -676,7 +676,22 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
   fromDate: string
   toDate: string
   show: 'INCOME' | 'EXPENSE' | 'ACCOUNTS'
+  onBarClick?: (from: string, to: string) => void
 }) {
+  const handleBar = (label: string) => {
+    if (!onBarClick) return
+    const m = /^(\d{4})(?:-(\d{2}))?$/.exec(label)
+    if (!m) return
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const year = Number(m[1])
+    if (m[2]) {
+      const month = Number(m[2])
+      const last = new Date(year, month, 0).getDate()
+      onBarClick(`${year}-${pad(month)}-01`, `${year}-${pad(month)}-${pad(last)}`)
+    } else {
+      onBarClick(`${year}-01-01`, `${year}-12-31`)
+    }
+  }
   const [metric, setMetric] = useState<'base' | 'ref'>('ref')
   const monthly = periodType === 'monthly'
   const totals = new Map<number, number>() // key: year (yearly) or year*12+month0 (monthly)
@@ -788,7 +803,8 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
             const valueY = yOf(bar.value)
             const y = Math.min(zeroY, valueY)
             return (
-              <g key={bar.label}>
+              <g key={bar.label} style={{ cursor: onBarClick ? 'pointer' : undefined }} onClick={() => handleBar(bar.label)}>
+                <rect x={cx - plotW / bars.length / 2} y={MARGIN.top} width={plotW / bars.length} height={plotH} fill='transparent' />
                 <rect
                   x={cx - barW / 2}
                   y={y}
@@ -3489,11 +3505,12 @@ function App() {
   }
 
   const openTransactionsFromExpenses = async (
-    type: 'EXPENSE' | 'BUDGET',
+    type: 'INCOME' | 'EXPENSE' | 'BUDGET' | 'all',
     category: string,
     fromDate: string,
     toDate: string,
     eventName: string,
+    accountName = 'all',
   ) => {
     setActiveMenu('tranzactii')
     setIsCommandsOpen(false)
@@ -3508,8 +3525,9 @@ function App() {
     setTransactionsPeriodCursor(getPeriodCursorForDateRange(fromDate))
     setSelectedTrType(type)
     setSelectedTrEvent(eventName || 'all')
-    setSelectedAccount('all')
-    setAvailableCategories((current) => [...new Set([...current, category])].sort((a, b) => a.localeCompare(b)))
+    setSelectedAccount(accountName)
+    setAvailableAccounts((current) => accountName === 'all' ? current : [...new Set([...current, accountName])].sort((a, b) => a.localeCompare(b)))
+    setAvailableCategories((current) => category === 'all' ? current : [...new Set([...current, category])].sort((a, b) => a.localeCompare(b)))
     if (eventName) {
       setAvailableTrEvents((current) => [...new Set([...current, eventName])].sort((a, b) => a.localeCompare(b)))
     }
@@ -3536,10 +3554,10 @@ function App() {
       const dbInfo = await inspectCurrentDb({
         transactionsOffset: 0,
         transactionsLimit: transactionsPageSize,
-        transactionsTypeFilter: type,
+        transactionsTypeFilter: type === 'all' ? undefined : type,
         transactionsEventFilter: eventName || undefined,
-        transactionsAccountFilter: undefined,
-        transactionsCategoryFilter: category,
+        transactionsAccountFilter: accountName === 'all' ? undefined : accountName,
+        transactionsCategoryFilter: category === 'all' ? undefined : category,
         transactionsDescriptionFilter: undefined,
         transactionsFromDate: fromDate || undefined,
         transactionsToDate: toDate || undefined,
@@ -3554,8 +3572,9 @@ function App() {
       setAvailableTrTypes(dbInfo.latestTransactions?.availableTrTypes ?? [])
       setAvailableTrEvents([...new Set([...(dbInfo.latestTransactions?.availableTrEvents ?? []), ...(eventName ? [eventName] : [])])]
         .sort((a, b) => a.localeCompare(b)))
-      setAvailableAccounts(dbInfo.latestTransactions?.availableAccounts ?? [])
-      setAvailableCategories([...new Set([...(dbInfo.latestTransactions?.availableCategories ?? []), category])]
+      setAvailableAccounts([...new Set([...(dbInfo.latestTransactions?.availableAccounts ?? []), ...(accountName !== 'all' ? [accountName] : [])])]
+        .sort((a, b) => a.localeCompare(b)))
+      setAvailableCategories([...new Set([...(dbInfo.latestTransactions?.availableCategories ?? []), ...(category !== 'all' ? [category] : [])])]
         .sort((a, b) => a.localeCompare(b)))
       setTransactionsOffset(dbInfo.latestTransactions?.offset ?? 0)
       setTransactionsTotalRows(dbInfo.latestTransactions?.totalRows ?? 0)
@@ -4757,6 +4776,17 @@ function App() {
                 fromDate={historyFromApplied}
                 toDate={historyToApplied}
                 show={historyShow}
+                onBarClick={(from, to) => {
+                  const isAccounts = historyShow === 'ACCOUNTS'
+                  void openTransactionsFromExpenses(
+                    isAccounts ? 'all' : historyShow,
+                    isAccounts || historyCategory === HISTORY_TOTAL ? 'all' : historyCategory,
+                    from,
+                    to,
+                    '',
+                    isAccounts && historyCategory !== HISTORY_ALL ? historyCategory : 'all',
+                  )
+                }}
               />
             )}
             {!historyLoading && historyCategory && historyItems.length === 0 && historyOpeningItems.length === 0 && !historyError && (
