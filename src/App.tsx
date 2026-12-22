@@ -40,6 +40,8 @@ import {
   type MonthlyTotalsKey,
   type MeterReading,
   type MeterTariff,
+  // Add getItemsPage for SankeyWidget
+  getItemsPage,
 } from './api/dbApi'
 
 declare const __APP_VERSION__: string
@@ -47,7 +49,7 @@ declare const __BUILD_DATE__: string
 declare const __GIT_COMMIT__: string
 declare const __GIT_DIRTY__: boolean
 
-type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'meters' | 'setari' | 'new-note' | 'fixer-log' | 'history'
+type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'meters' | 'setari' | 'new-note' | 'fixer-log' | 'history' | 'sankey'
 const MENU_TITLES: Record<MenuItem, string> = {
   'new-note': 'New Note',
   dashboard: 'Dashboard',
@@ -58,6 +60,7 @@ const MENU_TITLES: Record<MenuItem, string> = {
   comenzi: 'Commands',
   'fixer-log': 'FixerLog',
   history: 'History',
+  sankey: 'Sankey',
 }
 type SortColumn = 'date' | 'value'
 type SortDirection = 'asc' | 'desc'
@@ -91,6 +94,8 @@ const LATEST_RATE_FORMATTER = new Intl.NumberFormat('en-US', { maximumFractionDi
 const PERIOD_TOTAL_FORMATTER = new Intl.NumberFormat('ro-RO', {
   maximumFractionDigits: 0,
 })
+const HISTORY_TOTAL = '__TOTAL__'
+const HISTORY_ALL = '__ALL__'
 const EXPENSE_CHART_COLORS = ['#ef4444', '#f97316', '#eab308', '#22c55e', '#14b8a6', '#3b82f6', '#8b5cf6', '#ec4899']
 
 type InspectedDbInfo = Awaited<ReturnType<typeof inspectLocalSqlite>>
@@ -658,6 +663,558 @@ function PeriodTotalsWidget({
   )
 }
 // Dashboard widget: value (sum trValueBase / trValueRef where trSource = account) for each enabled account.
+
+type SankeyAmount = { base: number; ref: number }
+
+// History page: bar chart per month/year. Missing periods are filled with 0,
+// from the earliest received period up to the current one.
+function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate, toDate, show }: {
+  items: Record<string, unknown>[]
+  openingItems: Record<string, unknown>[]
+  periodType: 'monthly' | 'yearly'
+  currencies: CurrencyLabels
+  fromDate: string
+  toDate: string
+  show: 'INCOME' | 'EXPENSE' | 'ACCOUNTS'
+}) {
+  const [metric, setMetric] = useState<'base' | 'ref'>('ref')
+  const monthly = periodType === 'monthly'
+  const totals = new Map<number, number>() // key: year (yearly) or year*12+month0 (monthly)
+  items.forEach((item) => {
+    const raw = String(item.year_month ?? item.YearMonth ?? item.year ?? item.Year ?? '')
+    const match = monthly ? /(\d{4})\D*(\d{1,2})/.exec(raw) : /(\d{4})/.exec(raw)
+    if (!match) return
+    const key = monthly ? Number(match[1]) * 12 + (Number(match[2]) - 1) : Number(match[1])
+    const rawValue = Number(metric === 'base'
+      ? show === 'ACCOUNTS'
+        ? item.sum_trValueBase ?? item.trValueBase ?? 0
+        : item.sum_trValueBase_Dest ?? item.trValueBase_Dest ?? 0
+      : show === 'ACCOUNTS'
+        ? item.sum_trValueRef ?? item.trValueRef ?? 0
+        : item.sum_trValueRef_Dest ?? item.trValueRef_Dest ?? 0)
+    const value = Number.isFinite(rawValue) ? (show === 'ACCOUNTS' ? rawValue : Math.abs(rawValue)) : 0
+    totals.set(key, (totals.get(key) ?? 0) + value)
+  })
+  const now = new Date()
+  const nowKey = monthly ? now.getFullYear() * 12 + now.getMonth() : now.getFullYear()
+  const keyOfDate = (value: string) => {
+    const match = /^(\d{4})-(\d{2})/.exec(value)
+    if (!match) return null
+    return monthly ? Number(match[1]) * 12 + (Number(match[2]) - 1) : Number(match[1])
+  }
+  const firstKey = keyOfDate(fromDate) ?? (totals.size ? Math.min(...totals.keys()) : keyOfDate(toDate) ?? nowKey)
+  const lastKey = keyOfDate(toDate) ?? Math.max(nowKey, ...(totals.size ? [...totals.keys()] : [nowKey]))
+  const bars: Array<{ label: string; value: number }> = []
+  for (let key = firstKey; key <= lastKey; key++) {
+    const label = monthly
+      ? `${Math.floor(key / 12)}-${String((key % 12) + 1).padStart(2, '0')}`
+      : String(key)
+    bars.push({ label, value: totals.get(key) ?? 0 })
+  }
+  const openingBalance = show === 'ACCOUNTS'
+    ? openingItems.reduce((sum, item) => {
+        const value = Number(metric === 'base'
+          ? item.sum_trValueBase ?? item.trValueBase ?? 0
+          : item.sum_trValueRef ?? item.trValueRef ?? 0)
+        return sum + (Number.isFinite(value) ? value : 0)
+      }, 0)
+    : 0
+  let runningTotal = openingBalance
+  const cumulative = [{ label: fromDate ? `Before ${fromDate}` : 'Start', value: runningTotal }, ...bars.map((bar) => {
+    runningTotal += bar.value
+    return { label: bar.label, value: runningTotal }
+  })]
+
+  const minValue = Math.min(0, ...bars.map((b) => b.value))
+  const maxValue = Math.max(0, ...bars.map((b) => b.value), 1)
+  const magnitude = Math.pow(10, Math.floor(Math.log10(Math.max(Math.abs(minValue), maxValue, 1))))
+  const niceStep = [1, 2, 2.5, 5, 10].map((m) => m * magnitude / 2).find((s) => (maxValue - minValue) / s <= 6) ?? magnitude * 5
+  const yMin = Math.floor(minValue / niceStep) * niceStep
+  const yMax = Math.ceil(maxValue / niceStep) * niceStep
+  const ticks: number[] = []
+  for (let t = yMin; t <= yMax + niceStep / 2; t += niceStep) ticks.push(t)
+  const cumulativeMin = Math.min(0, ...cumulative.map((point) => point.value))
+  const cumulativeMax = Math.max(0, ...cumulative.map((point) => point.value), 1)
+  const cumulativeMagnitude = Math.pow(10, Math.floor(Math.log10(Math.max(Math.abs(cumulativeMin), cumulativeMax, 1))))
+  const cumulativeStep = [1, 2, 2.5, 5, 10]
+    .map((m) => m * cumulativeMagnitude / 2)
+    .find((step) => (cumulativeMax - cumulativeMin) / step <= 6) ?? cumulativeMagnitude * 5
+  const cumulativeYMin = Math.floor(cumulativeMin / cumulativeStep) * cumulativeStep
+  const cumulativeYMax = Math.ceil(cumulativeMax / cumulativeStep) * cumulativeStep
+  const cumulativeTicks: number[] = []
+  for (let t = cumulativeYMin; t <= cumulativeYMax + cumulativeStep / 2; t += cumulativeStep) cumulativeTicks.push(t)
+
+  const MARGIN = { left: 70, right: 120, top: 32, bottom: 56 }
+  const slot = monthly ? 22 : 48
+  const plotW = Math.max(600, bars.length * slot)
+  const plotH = 280
+  const width = MARGIN.left + plotW + MARGIN.right
+  const height = MARGIN.top + plotH + MARGIN.bottom
+  const barW = Math.max(4, (plotW / bars.length) * 0.7)
+  const labelEvery = Math.max(1, Math.ceil(bars.length / (plotW / 46)))
+  const yOf = (v: number) => MARGIN.top + plotH - ((v - yMin) / (yMax - yMin || 1)) * plotH
+  const cumulativeYOf = (v: number) => MARGIN.top + plotH - ((v - cumulativeYMin) / (cumulativeYMax - cumulativeYMin || 1)) * plotH
+  const zeroY = yOf(0)
+  const unit = metric === 'base' ? currencies.base : currencies.ref
+
+  return (
+    <div style={{ display: 'grid', gap: '8px' }}>
+      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+        {(['base', 'ref'] as const).map((m) => (
+          <button
+            key={m}
+            type='button'
+            aria-pressed={metric === m}
+            onClick={() => setMetric(m)}
+            style={{ padding: '6px 12px', border: '1px solid #9bbcf5', borderRadius: '6px', background: metric === m ? '#dceafe' : '#fff' }}
+          >
+            {m === 'base' ? currencies.base : currencies.ref}
+          </button>
+        ))}
+      </div>
+      <div style={{ overflowX: 'auto' }}>
+        <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role='img' aria-label='History bar chart with cumulative line'>
+          {ticks.map((t) => (
+            <g key={t}>
+              <line x1={MARGIN.left} x2={MARGIN.left + plotW} y1={yOf(t)} y2={yOf(t)} stroke={t === 0 ? '#6b7280' : '#e5e7eb'} strokeWidth={t === 0 ? 1.5 : 1} />
+              <text x={MARGIN.left - 8} y={yOf(t)} fontSize='11' fill='#4b5563' textAnchor='end' dominantBaseline='middle'>
+                {PERIOD_TOTAL_FORMATTER.format(t)}
+              </text>
+            </g>
+          ))}
+          <text x={14} y={MARGIN.top + plotH / 2} fontSize='11' fill='#4b5563' textAnchor='middle' transform={`rotate(-90 14 ${MARGIN.top + plotH / 2})`}>{unit}</text>
+          {bars.map((bar, idx) => {
+            const cx = MARGIN.left + (idx + 0.5) * (plotW / bars.length)
+            const valueY = yOf(bar.value)
+            const y = Math.min(zeroY, valueY)
+            return (
+              <g key={bar.label}>
+                <rect
+                  x={cx - barW / 2}
+                  y={y}
+                  width={barW}
+                  height={Math.max(0, Math.abs(zeroY - valueY))}
+                  fill={show === 'EXPENSE' || (show === 'ACCOUNTS' && bar.value < 0) ? '#c0392b' : '#2e8b57'}
+                  rx='2'
+                >
+                  <title>{`${bar.label}: ${VALUE_SUM_FORMATTER.format(bar.value)} ${unit}`}</title>
+                </rect>
+                {idx % labelEvery === 0 && (
+                  <text
+                    x={cx}
+                    y={MARGIN.top + plotH + 14}
+                    fontSize='11'
+                    fill='#374151'
+                    textAnchor={monthly ? 'end' : 'middle'}
+                    transform={monthly ? `rotate(-45 ${cx} ${MARGIN.top + plotH + 14})` : undefined}
+                  >
+                    {bar.label}
+                  </text>
+                )}
+              </g>
+            )
+          })}
+          {cumulativeTicks.map((tick) => (
+            <g key={`cumulative-tick-${tick}`}>
+              <text x={MARGIN.left + plotW + 7} y={cumulativeYOf(tick)} fontSize='10' fill='#2563eb' dominantBaseline='middle'>
+                {PERIOD_TOTAL_FORMATTER.format(tick)}
+              </text>
+            </g>
+          ))}
+          <line x1={MARGIN.left + plotW} x2={MARGIN.left + plotW} y1={MARGIN.top} y2={MARGIN.top + plotH} stroke='#93c5fd' />
+          <text
+            x={MARGIN.left + plotW + MARGIN.right / 2}
+            y='18'
+            fontSize='10'
+            fill='#2563eb'
+            textAnchor='middle'
+            fontWeight='600'
+          >
+            Cumulative {unit}
+          </text>
+          <polyline
+            points={cumulative.map((point, idx) => {
+              const cx = idx === 0 ? MARGIN.left : MARGIN.left + (idx - 0.5) * (plotW / bars.length)
+              return `${cx},${cumulativeYOf(point.value)}`
+            }).join(' ')}
+            fill='none'
+            stroke='#2563eb'
+            strokeWidth='2.5'
+            strokeLinejoin='round'
+            strokeLinecap='round'
+          />
+          {cumulative.map((point, idx) => {
+            const cx = idx === 0 ? MARGIN.left : MARGIN.left + (idx - 0.5) * (plotW / bars.length)
+            const cy = cumulativeYOf(point.value)
+            return (
+              <circle key={`cumulative-point-${point.label}`} cx={cx} cy={cy} r='3' fill='#2563eb'>
+                <title>{`${point.label} cumulative: ${VALUE_SUM_FORMATTER.format(point.value)} ${unit}`}</title>
+              </circle>
+            )
+          })}
+          <line x1={MARGIN.left} x2={MARGIN.left + plotW} y1={zeroY} y2={zeroY} stroke='#6b7280' />
+        </svg>
+      </div>
+    </div>
+  )
+}
+
+function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChange }: {
+  isRemote: boolean
+  currencies: CurrencyLabels
+  fromDate: string
+  toDate: string
+  onDateRangeChange: (fromDate: string, toDate: string) => void
+}) {
+  const [result, setResult] = useState<{ incomes: Map<string, SankeyAmount>; expenses: Map<string, SankeyAmount>; error: string } | null>(null)
+  const [isLoading, setIsLoading] = useState(false)
+  const [fromDateInput, setFromDateInput] = useState(fromDate)
+  const [toDateInput, setToDateInput] = useState(toDate)
+  const [appliedFromDate, setAppliedFromDate] = useState(fromDate)
+  const [appliedToDate, setAppliedToDate] = useState(toDate)
+  const [dateFilterError, setDateFilterError] = useState('')
+  const initialPeriodMode = getPeriodModeForDateRange(fromDate, toDate)
+  const [periodMode, setPeriodMode] = useState<'month' | 'year' | null>(
+    initialPeriodMode === 'month' || initialPeriodMode === 'year' ? initialPeriodMode : null,
+  )
+  const [periodCursor, setPeriodCursor] = useState(() => {
+    const cursor = getPeriodCursorForDateRange(fromDate)
+    return { year: cursor.year, month: cursor.month }
+  })
+
+  const applyPeriod = (cursor: { year: number; month: number }, mode: 'year' | 'month') => {
+    const from = getLocalDateInputValueFromDate(mode === 'year'
+      ? new Date(cursor.year, 0, 1)
+      : new Date(cursor.year, cursor.month, 1))
+    const to = getLocalDateInputValueFromDate(mode === 'year'
+      ? new Date(cursor.year, 11, 31)
+      : new Date(cursor.year, cursor.month + 1, 0))
+    setPeriodCursor(cursor)
+    setPeriodMode(mode)
+    setFromDateInput(from)
+    setToDateInput(to)
+    setAppliedFromDate(from)
+    setAppliedToDate(to)
+    onDateRangeChange(from, to)
+    setDateFilterError('')
+  }
+
+  const applyDateRange = () => {
+    if (fromDateInput && !/^\d{4}-\d{2}-\d{2}$/.test(fromDateInput)) {
+      setDateFilterError('Alege o data de inceput valida.')
+      return
+    }
+    if (toDateInput && !/^\d{4}-\d{2}-\d{2}$/.test(toDateInput)) {
+      setDateFilterError('Alege o data de sfarsit valida.')
+      return
+    }
+    if (fromDateInput && toDateInput && fromDateInput > toDateInput) {
+      setDateFilterError('Data de inceput trebuie sa fie inaintea datei de sfarsit.')
+      return
+    }
+    setAppliedFromDate(fromDateInput)
+    setAppliedToDate(toDateInput)
+    onDateRangeChange(fromDateInput, toDateInput)
+    setPeriodMode(null)
+    setDateFilterError('')
+  }
+
+  const resetDateRange = () => {
+    setFromDateInput('')
+    setToDateInput('')
+    setAppliedFromDate('')
+    setAppliedToDate('')
+    onDateRangeChange('', '')
+    setPeriodMode(null)
+    const now = new Date()
+    setPeriodCursor({ year: now.getFullYear(), month: now.getMonth() })
+    setDateFilterError('')
+  }
+
+  const togglePeriodMode = (mode: 'year' | 'month') => {
+    if (periodMode === mode) {
+      setPeriodMode(null)
+      return
+    }
+    applyPeriod(periodCursor, mode)
+  }
+
+  const shiftPeriod = (delta: number) => {
+    if (!periodMode) return
+    const shifted = periodMode === 'year'
+      ? new Date(periodCursor.year + delta, 0, 1)
+      : new Date(periodCursor.year, periodCursor.month + delta, 1)
+    applyPeriod({ year: shifted.getFullYear(), month: shifted.getMonth() }, periodMode)
+  }
+
+  useEffect(() => {
+    if (!isRemote) {
+      setResult(null)
+      return
+    }
+    let cancelled = false
+    setIsLoading(true)
+    setResult(null)
+
+    const incomeFilters: Record<string, string> = { trType: 'INCOME' }
+    const expenseFilters: Record<string, string> = { trType: 'EXPENSE' }
+
+    let startDate: string | undefined
+    let endDate: string | undefined
+
+    if (appliedFromDate) {
+      const [year, month, day] = appliedFromDate.split('-').map(Number)
+      startDate = String(new Date(year, month - 1, day).getTime())
+    }
+    if (appliedToDate) {
+      const [year, month, day] = appliedToDate.split('-').map(Number)
+      endDate = String(new Date(year, month - 1, day, 23, 59, 59).getTime())
+    }
+
+    Promise.all([
+      getItemsPage({ table: 'transactions', filters: incomeFilters, startDate, endDate, groupBy: 'trDestination', sumBy: ['trValueBase_Dest', 'trValueRef_Dest'] }),
+      getItemsPage({ table: 'transactions', filters: expenseFilters, startDate, endDate, groupBy: 'trDestination', sumBy: ['trValueBase_Dest', 'trValueRef_Dest'] }),
+    ])
+       .then(([incomeData, expenseData]) => {
+         if (!cancelled) {
+           const incomes = new Map<string, SankeyAmount>()
+           const expenses = new Map<string, SankeyAmount>()
+           const readRow = (row: Record<string, unknown>): SankeyAmount => ({
+             base: Math.abs(Number(row.sum_trValueBase_Dest ?? row.trValueBase_Dest ?? 0)) || 0,
+             ref: Math.abs(Number(row.sum_trValueRef_Dest ?? row.trValueRef_Dest ?? 0)) || 0,
+           })
+           incomeData.rows.forEach((row) => {
+             const dest = String(row.trDestination || 'Unknown')
+             const amount = readRow(row)
+             if (amount.base !== 0) incomes.set(dest, amount)
+           })
+           expenseData.rows.forEach((row) => {
+             const dest = String(row.trDestination || 'Unknown')
+             const amount = readRow(row)
+             if (amount.base !== 0) expenses.set(dest, amount)
+           })
+
+           setResult({ incomes, expenses, error: '' })
+         }
+       })
+      .catch((error) => {
+        if (!cancelled) {
+          setResult({ incomes: new Map(), expenses: new Map(), error: toErrorMessage(error) })
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false)
+      })
+
+    return () => { cancelled = true }
+  }, [isRemote, appliedFromDate, appliedToDate])
+
+  if (!isRemote) {
+    return <p className='monthly-widget__note'>Sankey este disponibil cu o conexiune API remote.</p>
+  }
+
+  const incomes = result?.incomes ?? new Map<string, SankeyAmount>()
+  const expenses = result?.expenses ?? new Map<string, SankeyAmount>()
+
+  return (
+    <div className='monthly-widget' style={{ display: 'grid', gap: '12px' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: '8px' }}>
+        <label style={{ display: 'grid', gap: '4px' }}>
+          <span>From</span>
+          <input type='date' aria-label='From date' value={fromDateInput} onChange={(event) => {
+            setFromDateInput(event.target.value)
+            setPeriodMode(null)
+            setDateFilterError('')
+            const [year, month] = event.target.value.split('-').map(Number)
+            if (year && month) setPeriodCursor({ year, month: month - 1 })
+          }} />
+        </label>
+        <label style={{ display: 'grid', gap: '4px' }}>
+          <span>To</span>
+          <input type='date' aria-label='To date' value={toDateInput} onChange={(event) => {
+            setToDateInput(event.target.value)
+            setPeriodMode(null)
+            setDateFilterError('')
+          }} />
+        </label>
+        <button type='button' onClick={applyDateRange} disabled={isLoading} style={{ padding: '8px 12px' }}>Apply</button>
+        <button type='button' onClick={resetDateRange} disabled={isLoading || (!fromDateInput && !toDateInput && !appliedFromDate && !appliedToDate)} style={{ padding: '8px 12px' }}>Reset</button>
+        {(['year', 'month'] as const).map((mode) => (
+          <button
+            key={mode}
+            type='button'
+            aria-pressed={periodMode === mode}
+            onClick={() => togglePeriodMode(mode)}
+            disabled={isLoading}
+            style={{
+              padding: '8px 12px',
+              border: '1px solid #9bbcf5',
+              borderRadius: '6px',
+              background: periodMode === mode ? '#dceafe' : '#fff',
+            }}
+          >
+            {mode === 'year' ? 'Year' : 'Month'}
+          </button>
+        ))}
+        <button type='button' onClick={() => shiftPeriod(-1)} disabled={!periodMode || isLoading} style={{ padding: '8px 12px' }}>Prev</button>
+        <button type='button' onClick={() => shiftPeriod(1)} disabled={!periodMode || isLoading} style={{ padding: '8px 12px' }}>Next</button>
+      </div>
+
+      {dateFilterError && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{dateFilterError}</p>}
+      {result?.error && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{result.error}</p>}
+
+      {isLoading ? (
+        <p role='status' className='monthly-widget__note'>Loading Sankey data...</p>
+      ) : incomes.size === 0 && expenses.size === 0 ? (
+        <p className='monthly-widget__note'>Nu exista date Income/Expense pentru perioada selectata.</p>
+      ) : (() => {
+        const incomeEntries = Array.from(incomes.entries()).sort((a, b) => b[1].base - a[1].base)
+        const expenseEntries = Array.from(expenses.entries()).sort((a, b) => b[1].base - a[1].base)
+
+        const sumOf = (entries: Array<[string, SankeyAmount]>): SankeyAmount => entries.reduce(
+          (acc, [, v]) => ({ base: acc.base + v.base, ref: acc.ref + v.ref }),
+          { base: 0, ref: 0 },
+        )
+        const totalIncomeAmt = sumOf(incomeEntries)
+        const totalExpenseAmt = sumOf(expenseEntries)
+        const totalIncome = totalIncomeAmt.base
+        const savingsAmt: SankeyAmount = {
+          base: Math.max(0, totalIncomeAmt.base - totalExpenseAmt.base),
+          ref: Math.max(0, totalIncomeAmt.ref - totalExpenseAmt.ref),
+        }
+        const rightEntries: Array<{ name: string; amount: SankeyAmount; kind: 'expense' | 'savings' }> = [
+          ...expenseEntries.map(([name, amount]) => ({ name, amount, kind: 'expense' as const })),
+          ...(savingsAmt.base > 0 ? [{ name: 'Savings', amount: savingsAmt, kind: 'savings' as const }] : []),
+        ]
+        const flowTotal = Math.max(totalIncomeAmt.base, totalExpenseAmt.base + savingsAmt.base, 1)
+
+        // One common scale (px per base-currency unit) for every node and ribbon.
+        const GAP = 14
+        const TOP = 70
+        const AVAILABLE = 520
+        const LABEL_GAP = 36 // minimum vertical distance between two labels
+        const maxGaps = Math.max(incomeEntries.length, rightEntries.length, 1) * GAP
+        const k = Math.max(0.0001, (AVAILABLE - maxGaps) / flowTotal)
+
+        const NODE_W = 20
+        const X1 = 280 // right edge of column 1
+        const X2 = 620 // column 2 left edge
+        const X3 = 920 // column 3 left edge
+        const LEADER = 26
+
+        type Seg = { name: string; amount: SankeyAmount; y: number; h: number; labelY: number }
+        const stack = <T extends { amount: SankeyAmount }>(items: T[]) => {
+          let y = TOP
+          return items.map((item) => {
+            const h = item.amount.base * k
+            const seg = { ...item, y, h, labelY: y + h / 2 }
+            y += h + GAP
+            return seg
+          })
+        }
+        // Spread labels so they never overlap (nodes keep their exact proportional size).
+        const spread = (segs: Seg[]) => {
+          for (let i = 1; i < segs.length; i++) {
+            segs[i].labelY = Math.max(segs[i].labelY, segs[i - 1].labelY + LABEL_GAP)
+          }
+        }
+        const leftSegs = stack(incomeEntries.map(([name, amount]) => ({ name, amount })))
+        const rightSegs = stack(rightEntries)
+        spread(leftSegs)
+        spread(rightSegs)
+
+        const bottomOf = (segs: Seg[]) => segs.reduce((m, s) => Math.max(m, s.y + s.h, s.labelY + LABEL_GAP / 2), TOP)
+        const midH = totalIncome * k
+        const contentBottom = Math.max(bottomOf(leftSegs), bottomOf(rightSegs), TOP + midH)
+        const midY = TOP + Math.max(0, (Math.min(contentBottom - TOP, AVAILABLE) - midH) / 2)
+        const svgHeight = contentBottom + 40
+
+        const ribbon = (xa: number, ya0: number, ya1: number, xb: number, yb0: number, yb1: number) => {
+          const xm = (xa + xb) / 2
+          return `M ${xa} ${ya0} C ${xm} ${ya0}, ${xm} ${yb0}, ${xb} ${yb0} L ${xb} ${yb1} C ${xm} ${yb1}, ${xm} ${ya1}, ${xa} ${ya1} Z`
+        }
+
+        // Income items -> Total Income (same order, same scale).
+        let midCursorIn = midY
+        const inRibbons = leftSegs.map((seg) => {
+          const d = ribbon(X1, seg.y, seg.y + seg.h, X2, midCursorIn, midCursorIn + seg.h)
+          midCursorIn += seg.h
+          return d
+        })
+        // Total Income -> Expenses (+ Savings).
+        let midCursorOut = midY
+        const outRibbons = rightSegs.map((seg) => {
+          const d = ribbon(X2 + NODE_W, midCursorOut, midCursorOut + seg.h, X3, seg.y, seg.y + seg.h)
+          midCursorOut += seg.h
+          return d
+        })
+
+        const GREEN = '#2e8b57'
+        const RED = '#c0392b'
+        const TEAL = '#16a085'
+        const fmtAmount = (a: SankeyAmount) =>
+          `${VALUE_SUM_FORMATTER.format(a.base)} ${currencies.base} / ${VALUE_SUM_FORMATTER.format(a.ref)} ${currencies.ref}`
+
+        return (
+          <svg viewBox={`0 0 1240 ${svgHeight}`} style={{ width: '100%', height: 'auto', borderRadius: '8px', backgroundColor: '#fafafa' }}>
+            <text x={X1 - NODE_W} y='35' fontSize='15' fontWeight='bold' fill='#374151' textAnchor='end'>INCOME</text>
+            <text x={X2 + NODE_W / 2} y='35' fontSize='15' fontWeight='bold' fill='#374151' textAnchor='middle'>TOTAL</text>
+            <text x={X3} y='35' fontSize='15' fontWeight='bold' fill='#374151'>EXPENSES</text>
+
+            {/* Ribbons: thickness == base value * k */}
+            {inRibbons.map((d, idx) => (
+              <path key={`in-${idx}`} d={d} fill={GREEN} opacity='0.35'>
+                <title>{`${leftSegs[idx].name}: ${fmtAmount(leftSegs[idx].amount)}`}</title>
+              </path>
+            ))}
+            {outRibbons.map((d, idx) => (
+              <path key={`out-${idx}`} d={d} fill={rightSegs[idx].kind === 'savings' ? TEAL : RED} opacity='0.35'>
+                <title>{`${rightSegs[idx].name}: ${fmtAmount(rightSegs[idx].amount)}`}</title>
+              </path>
+            ))}
+
+            {/* Column 1: income items */}
+            {leftSegs.map((seg, idx) => {
+              const nodeX = X1 - NODE_W
+              const cy = seg.y + seg.h / 2
+              return (
+                <g key={`income-${idx}`}>
+                  <rect x={nodeX} y={seg.y} width={NODE_W} height={Math.max(seg.h, 1)} fill={GREEN} />
+                  <polyline points={`${nodeX},${cy} ${nodeX - LEADER / 2},${cy} ${nodeX - LEADER / 2},${seg.labelY} ${nodeX - LEADER},${seg.labelY}`} fill='none' stroke='#9ca3af' strokeWidth='1' />
+                  <text x={nodeX - LEADER - 6} y={seg.labelY - 7} fontSize='12' fontWeight='600' fill='#1f2937' textAnchor='end' dominantBaseline='middle'>{seg.name}</text>
+                  <text x={nodeX - LEADER - 6} y={seg.labelY + 8} fontSize='11' fill='#4b5563' textAnchor='end' dominantBaseline='middle'>{fmtAmount(seg.amount)}</text>
+                </g>
+              )
+            })}
+
+            {/* Column 2: Total Income */}
+            <g>
+              <rect x={X2} y={midY} width={NODE_W} height={Math.max(midH, 1)} fill={GREEN} />
+              <text x={X2 + NODE_W / 2} y={midY - 30} fontSize='12' fontWeight='700' fill='#1f2937' textAnchor='middle'>Total Income</text>
+              <text x={X2 + NODE_W / 2} y={midY - 14} fontSize='11' fill='#4b5563' textAnchor='middle'>{fmtAmount(totalIncomeAmt)}</text>
+            </g>
+
+            {/* Column 3: expenses, then savings */}
+            {rightSegs.map((seg, idx) => {
+              const nodeEdge = X3 + NODE_W
+              const cy = seg.y + seg.h / 2
+              return (
+                <g key={`right-${idx}`}>
+                  <rect x={X3} y={seg.y} width={NODE_W} height={Math.max(seg.h, 1)} fill={seg.kind === 'savings' ? TEAL : RED} />
+                  <polyline points={`${nodeEdge},${cy} ${nodeEdge + LEADER / 2},${cy} ${nodeEdge + LEADER / 2},${seg.labelY} ${nodeEdge + LEADER},${seg.labelY}`} fill='none' stroke='#9ca3af' strokeWidth='1' />
+                  <text x={nodeEdge + LEADER + 6} y={seg.labelY - 7} fontSize='12' fontWeight='600' fill='#1f2937' dominantBaseline='middle'>{seg.name}</text>
+                  <text x={nodeEdge + LEADER + 6} y={seg.labelY + 8} fontSize='11' fill='#4b5563' dominantBaseline='middle'>{fmtAmount(seg.amount)}</text>
+                </g>
+              )
+            })}
+          </svg>
+        )
+
+      })()}
+    </div>
+  )
+}
+
 function AccountsWidget({ isRemote, accountNames, currencies }: { isRemote: boolean; accountNames: string[]; currencies: CurrencyLabels }) {
   const [totals, setTotals] = useState<AccountTotal[]>([])
   const [error, setError] = useState('')
@@ -2101,11 +2658,127 @@ function App() {
     return explicitValue !== undefined ? ['true', '1', 'yes', 'da', 'on'].includes(explicitValue) : entry.boEnabled
   })
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
-  const [historyCategory, setHistoryCategory] = useState('')
+  const [historyShow, setHistoryShow] = useState<'INCOME' | 'EXPENSE' | 'ACCOUNTS'>('EXPENSE')
+  const [historyCategory, setHistoryCategory] = useState(HISTORY_TOTAL)
   const [historyPeriodType, setHistoryPeriodType] = useState<'monthly' | 'yearly'>('monthly')
   const [historyItems, setHistoryItems] = useState<Record<string, unknown>[]>([])
+  const [historyOpeningItems, setHistoryOpeningItems] = useState<Record<string, unknown>[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
+  const [historyDefaultRange] = useState(() => {
+    const year = new Date().getFullYear()
+    return { from: getLocalDateInputValueFromDate(new Date(year, 0, 1)), to: getLocalDateInputValueFromDate(new Date(year, 11, 31)) }
+  })
+  const [historyFromInput, setHistoryFromInput] = useState(historyDefaultRange.from)
+  const [historyToInput, setHistoryToInput] = useState(historyDefaultRange.to)
+  const [historyFromApplied, setHistoryFromApplied] = useState(historyDefaultRange.from)
+  const [historyToApplied, setHistoryToApplied] = useState(historyDefaultRange.to)
+  const [historyYearMode, setHistoryYearMode] = useState(true)
+  const [historyYear, setHistoryYear] = useState(() => new Date().getFullYear())
+  const [historyDateError, setHistoryDateError] = useState('')
+  useEffect(() => {
+    if (activeMenu !== 'history' || !historyCategory) {
+      if (!historyCategory) {
+        setHistoryItems([])
+        setHistoryOpeningItems([])
+        setHistoryError('')
+      }
+      return
+    }
+    if (!isRemoteSource) {
+      setHistoryError('History query requires a remote API connection.')
+      return
+    }
+    let cancelled = false
+    const toMs = (value: string, endOfDay: boolean) => {
+      const [year, month, day] = value.split('-').map(Number)
+      return String(endOfDay ? new Date(year, month - 1, day, 23, 59, 59).getTime() : new Date(year, month - 1, day).getTime())
+    }
+    const filters: Record<string, string> = historyShow === 'ACCOUNTS'
+      ? historyCategory === HISTORY_ALL ? {} : { trSource: historyCategory }
+      : historyCategory === HISTORY_TOTAL
+        ? { trType: historyShow }
+        : { trDestination: historyCategory, trType: historyShow }
+    const sumBy = historyShow === 'ACCOUNTS'
+      ? ['trValueBase', 'trValueRef']
+      : ['trValueBase_Dest', 'trValueRef_Dest']
+    const groupBy = historyPeriodType === 'monthly' ? 'year_month' : 'year'
+    setHistoryLoading(true)
+    setHistoryError('')
+    const historyRequest = getItems({
+      table: 'transactions',
+      filters,
+      startDate: historyFromApplied ? toMs(historyFromApplied, false) : undefined,
+      endDate: historyToApplied ? toMs(historyToApplied, true) : undefined,
+      groupBy,
+      sumBy,
+      orderBy: groupBy,
+      orderDir: 'DESC',
+    })
+    const openingRequest = historyShow === 'ACCOUNTS' && historyFromApplied
+      ? getItems({
+          table: 'transactions',
+          filters,
+          endDate: String(Number(toMs(historyFromApplied, false)) - 1),
+          groupBy,
+          sumBy,
+          orderBy: groupBy,
+          orderDir: 'DESC',
+        })
+      : Promise.resolve([] as Record<string, unknown>[])
+    Promise.all([historyRequest, openingRequest]).then(([rows, openingRows]) => {
+      if (!cancelled) {
+        setHistoryItems(rows)
+        setHistoryOpeningItems(openingRows)
+      }
+    }).catch((err: unknown) => {
+      if (!cancelled) {
+        setHistoryError(toErrorMessage(err))
+        setHistoryItems([])
+        setHistoryOpeningItems([])
+      }
+    }).finally(() => {
+      if (!cancelled) setHistoryLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [activeMenu, historyShow, historyCategory, historyPeriodType, historyFromApplied, historyToApplied, isRemoteSource])
+  const applyHistoryYear = (year: number) => {
+    const from = getLocalDateInputValueFromDate(new Date(year, 0, 1))
+    const to = getLocalDateInputValueFromDate(new Date(year, 11, 31))
+    setHistoryYear(year)
+    setHistoryYearMode(true)
+    setHistoryFromInput(from)
+    setHistoryToInput(to)
+    setHistoryFromApplied(from)
+    setHistoryToApplied(to)
+    setHistoryDateError('')
+  }
+  const applyHistoryDateRange = () => {
+    if (historyFromInput && historyToInput && historyFromInput > historyToInput) {
+      setHistoryDateError('Data de inceput trebuie sa fie inaintea datei de sfarsit.')
+      return
+    }
+    setHistoryFromApplied(historyFromInput)
+    setHistoryToApplied(historyToInput)
+    setHistoryYearMode(false)
+    setHistoryDateError('')
+  }
+  const resetHistoryDateRange = () => {
+    setHistoryFromInput('')
+    setHistoryToInput('')
+    setHistoryFromApplied('')
+    setHistoryToApplied('')
+    setHistoryYearMode(false)
+    setHistoryDateError('')
+  }
+  const toggleHistoryYear = () => {
+    if (historyYearMode) setHistoryYearMode(false)
+    else applyHistoryYear(historyYear)
+  }
+  const shiftHistoryYear = (delta: number) => {
+    if (historyYearMode) applyHistoryYear(historyYear + delta)
+  }
+
   const sqliteInputRef = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
     const closeMobileActionMenusOutside = (event: PointerEvent) => {
@@ -3828,6 +4501,23 @@ function App() {
 
               <button
                 onClick={() => {
+                  setActiveMenu('sankey')
+                  setIsCommandsOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: activeMenu === 'sankey' ? '#e8f0ff' : 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {MENU_TITLES.sankey}
+              </button>
+
+              <button
+                onClick={() => {
                   setActiveMenu('tranzactii')
                   setIsCommandsOpen(false)
                 }}
@@ -3961,51 +4651,44 @@ function App() {
         }}
       >
         {activeMenu === 'history' && (
-          <div style={{ display: 'grid', gap: '12px', maxWidth: '600px' }}>
-            <p style={{ margin: 0, color: '#444' }}>Select a category and period type:</p>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+          <div style={{ display: 'grid', gap: '12px' }}>
+            <p style={{ margin: 0, color: '#444' }}>Select what to show, the data to plot and the period type:</p>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px', maxWidth: '800px' }}>
               <label style={{ display: 'grid', gap: '6px' }}>
-                <span style={{ fontSize: '13px', color: '#555' }}>Category:</span>
+                <span style={{ fontSize: '13px', color: '#555' }}>Show:</span>
                 <select
-                  aria-label='Category'
-                  value={historyCategory}
-                  onChange={async (event) => {
-                    const val = event.target.value
-                    setHistoryCategory(val)
-                    if (!val) {
-                      setHistoryItems([])
-                      setHistoryError('')
-                      return
-                    }
-                    if (!isRemoteSource) {
-                      setHistoryError('History query requires a remote API connection.')
-                      return
-                    }
-                    setHistoryLoading(true)
-                    setHistoryError('')
-                    try {
-                      const rows = await getItems({
-                        action: 'getItems',
-                        table: 'transactions',
-                        filters: { trDestination: val, trType: 'EXPENSE' },
-                        groupBy: historyPeriodType === 'monthly' ? 'year_month' : 'year',
-                        sumBy: ['trValueBase_Dest', 'trValueRef_Dest'],
-                        orderBy: historyPeriodType === 'monthly' ? 'year_month' : 'year',
-                        orderDir: 'DESC',
-                      } as any)
-                      setHistoryItems(rows)
-                    } catch (err: unknown) {
-                      setHistoryError(toErrorMessage(err))
-                      setHistoryItems([])
-                    } finally {
-                      setHistoryLoading(false)
-                    }
+                  aria-label='Show'
+                  value={historyShow}
+                  onChange={(event) => {
+                    const show = event.target.value as 'INCOME' | 'EXPENSE' | 'ACCOUNTS'
+                    setHistoryShow(show)
+                    setHistoryCategory(show === 'ACCOUNTS' ? HISTORY_ALL : HISTORY_TOTAL)
                   }}
                   style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
                 >
-                  <option value=''>Select category...</option>
-                  {settingsMenuValues.categories.map((cat) => (
-                    <option key={cat.id ?? cat.name} value={cat.name}>{cat.name}</option>
+                  <option value='INCOME'>Income</option>
+                  <option value='EXPENSE'>Expense</option>
+                  <option value='ACCOUNTS'>Accounts</option>
+                </select>
+              </label>
+              <label style={{ display: 'grid', gap: '6px' }}>
+                <span style={{ fontSize: '13px', color: '#555' }}>Data to plot:</span>
+                <select
+                  aria-label='Data to plot'
+                  value={historyCategory}
+                  onChange={(event) => setHistoryCategory(event.target.value)}
+                  style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
+                >
+                  <option value=''>Select...</option>
+                  <option value={historyShow === 'ACCOUNTS' ? HISTORY_ALL : HISTORY_TOTAL}>
+                    {historyShow === 'ACCOUNTS' ? 'All' : 'Total'}
+                  </option>
+                  {(historyShow === 'INCOME'
+                    ? settingsMenuValues.incomes.filter((entry) => entry.boEnabled && entry.name)
+                    : historyShow === 'ACCOUNTS'
+                      ? settingsMenuValues.accounts.filter((entry) => entry.boEnabled && entry.name)
+                      : settingsMenuValues.categories.filter((entry) => entry.boEnabled && entry.name)).map((entry) => (
+                    <option key={entry.id ?? entry.name} value={entry.name}>{entry.name}</option>
                   ))}
                 </select>
               </label>
@@ -4014,34 +4697,7 @@ function App() {
                 <select
                   aria-label='Period type'
                   value={historyPeriodType}
-                  onChange={async (event) => {
-                    const pType = event.target.value as 'monthly' | 'yearly'
-                    setHistoryPeriodType(pType)
-                    if (!historyCategory) return
-                    if (!isRemoteSource) {
-                      setHistoryError('History query requires a remote API connection.')
-                      return
-                    }
-                    setHistoryLoading(true)
-                    setHistoryError('')
-                    try {
-                      const rows = await getItems({
-                        action: 'getItems',
-                        table: 'transactions',
-                        filters: { trDestination: historyCategory, trType: 'EXPENSE' },
-                        groupBy: pType === 'monthly' ? 'year_month' : 'year',
-                        sumBy: ['trValueBase_Dest', 'trValueRef_Dest'],
-                        orderBy: pType === 'monthly' ? 'year_month' : 'year',
-                        orderDir: 'DESC',
-                      } as any)
-                      setHistoryItems(rows)
-                    } catch (err: unknown) {
-                      setHistoryError(toErrorMessage(err))
-                      setHistoryItems([])
-                    } finally {
-                      setHistoryLoading(false)
-                    }
-                  }}
+                  onChange={(event) => setHistoryPeriodType(event.target.value as 'monthly' | 'yearly')}
                   style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
                 >
                   <option value='monthly'>Monthly</option>
@@ -4049,37 +4705,66 @@ function App() {
                 </select>
               </label>
             </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: '8px' }}>
+              <label style={{ display: 'grid', gap: '4px' }}>
+                <span>From</span>
+                <input type='date' aria-label='From date' value={historyFromInput} onChange={(event) => {
+                  setHistoryFromInput(event.target.value)
+                  setHistoryYearMode(false)
+                  setHistoryDateError('')
+                  const year = Number(event.target.value.split('-')[0])
+                  if (year) setHistoryYear(year)
+                }} />
+              </label>
+              <label style={{ display: 'grid', gap: '4px' }}>
+                <span>To</span>
+                <input type='date' aria-label='To date' value={historyToInput} onChange={(event) => {
+                  setHistoryToInput(event.target.value)
+                  setHistoryYearMode(false)
+                  setHistoryDateError('')
+                }} />
+              </label>
+              <button type='button' onClick={applyHistoryDateRange} disabled={historyLoading} style={{ padding: '8px 12px' }}>Apply</button>
+              <button
+                type='button'
+                onClick={resetHistoryDateRange}
+                disabled={historyLoading || (!historyFromInput && !historyToInput && !historyFromApplied && !historyToApplied)}
+                style={{ padding: '8px 12px' }}
+              >
+                Reset
+              </button>
+              <button
+                type='button'
+                aria-pressed={historyYearMode}
+                onClick={toggleHistoryYear}
+                disabled={historyLoading}
+                style={{ padding: '8px 12px', border: '1px solid #9bbcf5', borderRadius: '6px', background: historyYearMode ? '#dceafe' : '#fff' }}
+              >
+                Year
+              </button>
+              <button type='button' onClick={() => shiftHistoryYear(-1)} disabled={!historyYearMode || historyLoading} style={{ padding: '8px 12px' }}>Prev</button>
+              <button type='button' onClick={() => shiftHistoryYear(1)} disabled={!historyYearMode || historyLoading} style={{ padding: '8px 12px' }}>Next</button>
+            </div>
+            {historyDateError && <p role='alert' style={{ margin: 0, color: '#b42318' }}>{historyDateError}</p>}
             {historyLoading && <p style={{ margin: 0, color: '#666' }}>Loading history...</p>}
             {historyError && <p role='alert' style={{ margin: 0, color: '#b42318' }}>{historyError}</p>}
-            {historyItems.length > 0 && (
-              <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: '8px' }}>
-                <thead>
-                  <tr style={{ background: '#f8f9fa', borderBottom: '1px solid #ddd' }}>
-                    <th style={{ padding: '8px', textAlign: 'left' }}>{historyPeriodType === 'monthly' ? 'Year-Month' : 'Year'}</th>
-                    <th style={{ padding: '8px', textAlign: 'right' }}>Base Dest</th>
-                    <th style={{ padding: '8px', textAlign: 'right' }}>Ref Dest</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {historyItems.map((item, idx) => (
-                    <tr key={idx} style={{ borderBottom: '1px solid #eee' }}>
-                      <td style={{ padding: '8px' }}>{String(item.year_month ?? item.year ?? item.YearMonth ?? item.Year ?? '')}</td>
-                      <td style={{ padding: '8px', textAlign: 'right' }}>
-                        {TRANSACTION_AMOUNT_FORMATTER.format(Number(item.trValueBase_Dest ?? item.sum_trValueBase_Dest ?? 0))}
-                      </td>
-                      <td style={{ padding: '8px', textAlign: 'right' }}>
-                        {TRANSACTION_AMOUNT_FORMATTER.format(Number(item.trValueRef_Dest ?? item.sum_trValueRef_Dest ?? 0))}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            {(historyItems.length > 0 || historyOpeningItems.length > 0) && (
+              <HistoryBarChart
+                items={historyItems}
+                openingItems={historyOpeningItems}
+                periodType={historyPeriodType}
+                currencies={currencies}
+                fromDate={historyFromApplied}
+                toDate={historyToApplied}
+                show={historyShow}
+              />
             )}
-            {!historyLoading && historyCategory && historyItems.length === 0 && !historyError && (
-              <p style={{ margin: 0, color: '#666' }}>No transactions found for this category.</p>
+            {!historyLoading && historyCategory && historyItems.length === 0 && historyOpeningItems.length === 0 && !historyError && (
+              <p style={{ margin: 0, color: '#666' }}>No transactions found for this selection.</p>
             )}
           </div>
         )}
+
         {activeMenu === 'fixer-log' && <FixerLogView />}
         {activeMenu === 'new-note' && (
           <div style={{ display: 'grid', gap: '16px', maxWidth: '480px' }}>
@@ -4408,6 +5093,15 @@ function App() {
           <MetersWidget
             isRemote={isRemoteSource}
             meters={settingsMenuValues.meters}
+            fromDate={appliedFromDate}
+            toDate={appliedToDate}
+            onDateRangeChange={synchronizeDateRange}
+          />
+        )}
+        {activeMenu === 'sankey' && (
+          <SankeyWidget
+            isRemote={isRemoteSource}
+            currencies={currencies}
             fromDate={appliedFromDate}
             toDate={appliedToDate}
             onDateRangeChange={synchronizeDateRange}
