@@ -5,11 +5,13 @@ import { getLatestLocalCurrencyRows, getLocalCurrencyRate, getLocalExpenseDestin
 import { currencyDateTimestamp } from './sqlite/currencyDate'
 import type { LatestCurrencyRow } from './sqlite/currencyRows'
 import { getFixerLog, subscribeFixerLog } from './api/fixerLog'
+import { authClient } from './lib/auth'
 import {
   clearRemoteDbCache,
   DB_API_URL,
   getAccountTotals,
   getExpenseDestinationTotals,
+  getRemoteTransactionFilterValues,
   getLatestRemoteCurrencyRows,
   getRemoteCurrencyRate,
   getMonthlyTotals,
@@ -2528,7 +2530,74 @@ function NoteAmountInput({ label, value, onChange }: { label: string; value: str
   )
 }
 
-function App() {
+function AuthScreen() {
+  const { data: session, isPending } = authClient.useSession()
+  const [mode, setMode] = useState<'sign-in' | 'sign-up'>('sign-in')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [name, setName] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [authError, setAuthError] = useState('')
+
+  if (isPending) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', fontFamily: 'Arial, sans-serif' }}>
+        <p role='status'>Se verifica sesiunea...</p>
+      </div>
+    )
+  }
+
+  if (session) {
+    return null
+  }
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    setSubmitting(true)
+    setAuthError('')
+
+    const result = mode === 'sign-in'
+      ? await authClient.signIn.email({ email, password, callbackURL: window.location.pathname })
+      : await authClient.signUp.email({ email, password, name: name.trim() || email.split('@')[0], callbackURL: window.location.pathname })
+
+    if (result.error) {
+      setAuthError(result.error.message ?? 'Autentificarea a esuat.')
+    }
+    setSubmitting(false)
+  }
+
+  return (
+    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: '20px', boxSizing: 'border-box', fontFamily: 'Arial, sans-serif', background: '#f6f7f9' }}>
+      <form onSubmit={submit} style={{ width: 'min(380px, 100%)', display: 'grid', gap: '12px', padding: '24px', boxSizing: 'border-box', border: '1px solid #ddd', borderRadius: '12px', background: '#fff' }}>
+        <h1 style={{ margin: '0 0 4px', fontSize: '1.5rem' }}>{mode === 'sign-in' ? 'Autentificare' : 'Cont nou'}</h1>
+        {mode === 'sign-up' && (
+          <label style={{ display: 'grid', gap: '6px' }}>
+            Nume
+            <input value={name} onChange={(event) => setName(event.target.value)} autoComplete='name' style={{ minHeight: '42px', padding: '8px 10px', boxSizing: 'border-box' }} />
+          </label>
+        )}
+        <label style={{ display: 'grid', gap: '6px' }}>
+          Email
+          <input type='email' required value={email} onChange={(event) => setEmail(event.target.value)} autoComplete='email' style={{ minHeight: '42px', padding: '8px 10px', boxSizing: 'border-box' }} />
+        </label>
+        <label style={{ display: 'grid', gap: '6px' }}>
+          Parola
+          <input type='password' required minLength={8} value={password} onChange={(event) => setPassword(event.target.value)} autoComplete={mode === 'sign-in' ? 'current-password' : 'new-password'} style={{ minHeight: '42px', padding: '8px 10px', boxSizing: 'border-box' }} />
+        </label>
+        {authError && <p role='alert' style={{ margin: 0, color: '#b00020' }}>{authError}</p>}
+        <button type='submit' disabled={submitting} style={{ minHeight: '44px' }}>
+          {submitting ? 'Se proceseaza...' : mode === 'sign-in' ? 'Intra in cont' : 'Creeaza cont'}
+        </button>
+        <button type='button' onClick={() => { setAuthError(''); setMode((current) => current === 'sign-in' ? 'sign-up' : 'sign-in') }} style={{ minHeight: '40px' }}>
+          {mode === 'sign-in' ? 'Nu ai cont? Creeaza unul' : 'Ai deja cont? Autentifica-te'}
+        </button>
+      </form>
+    </div>
+  )
+}
+
+function FinanceApp() {
+  const { data: authSession } = authClient.useSession()
   const [activeMenu, setActiveMenu] = useState<MenuItem>('dashboard')
   const [newNoteType, setNewNoteType] = useState('EXPENSE')
   const [newNoteSetting, setNewNoteSetting] = useState('')
@@ -2551,6 +2620,14 @@ function App() {
   const [transactionActionError, setTransactionActionError] = useState('')
   const [noteMessage, setNoteMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
   const [isCommandsOpen, setIsCommandsOpen] = useState(false)
+  const [isUserMenuOpen, setIsUserMenuOpen] = useState(false)
+  const [isPasswordDialogOpen, setIsPasswordDialogOpen] = useState(false)
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('')
+  const [newPasswordInput, setNewPasswordInput] = useState('')
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('')
+  const [passwordChangeError, setPasswordChangeError] = useState('')
+  const [passwordChangeMessage, setPasswordChangeMessage] = useState('')
+  const [isPasswordChanging, setIsPasswordChanging] = useState(false)
   const [isDbLoading, setIsDbLoading] = useState(false)
   const [dbFileName, setDbFileName] = useState('')
   const [dbInfoMessage, setDbInfoMessage] = useState('Nicio baza SQLite incarcata.')
@@ -3265,7 +3342,7 @@ function App() {
         transactionsLimit: transactionsPageSize,
         transactionsSortColumn: 'date',
         transactionsSortDirection: 'desc',
-      })
+      }, false)
 
       if (isCancelled()) {
         return
@@ -3355,6 +3432,19 @@ function App() {
       isCancelled = true
     }
   }, [])
+
+  useEffect(() => {
+    if (activeMenu !== 'tranzactii' || !isRemoteSource) return
+    let cancelled = false
+    void getRemoteTransactionFilterValues().then(({ types, events }) => {
+      if (cancelled) return
+      setAvailableTrTypes(types)
+      setAvailableTrEvents(events)
+    }).catch((error: unknown) => {
+      if (!cancelled) setDbError(toErrorMessage(error))
+    })
+    return () => { cancelled = true }
+  }, [activeMenu, isRemoteSource, dbGeneration])
 
   useEffect(() => {
     if (!isCommandsOpen) {
@@ -3503,6 +3593,14 @@ function App() {
       if (generation === dbGenerationRef.current && requestId === transactionsPageRequestId.current) setIsTransactionsLoading(false)
     }
   }
+
+  const loadTransactionsOnMenuOpen = useEffectEvent(() => {
+    void handleTransactionsPageChange(0)
+  })
+  useEffect(() => {
+    if (activeMenu !== 'tranzactii' || !isRemoteSource || !hasTransactionsTable) return
+    loadTransactionsOnMenuOpen()
+  }, [activeMenu, isRemoteSource, hasTransactionsTable, dbGeneration])
 
   const openTransactionsFromExpenses = async (
     type: 'INCOME' | 'EXPENSE' | 'BUDGET' | 'all',
@@ -4441,6 +4539,34 @@ function App() {
     }
   }
 
+  const handleChangePassword = async (event: FormEvent) => {
+    event.preventDefault()
+    setPasswordChangeError('')
+    setPasswordChangeMessage('')
+    if (newPasswordInput !== confirmPasswordInput) {
+      setPasswordChangeError('Parolele noi nu coincid.')
+      return
+    }
+
+    setIsPasswordChanging(true)
+    try {
+      const { error } = await authClient.changePassword({
+        currentPassword: currentPasswordInput,
+        newPassword: newPasswordInput,
+        revokeOtherSessions: true,
+      })
+      if (error) throw new Error(error.message ?? 'Parola nu a putut fi schimbata.')
+      setPasswordChangeMessage('Parola a fost schimbata. Celelalte sesiuni au fost inchise.')
+      setCurrentPasswordInput('')
+      setNewPasswordInput('')
+      setConfirmPasswordInput('')
+    } catch (error) {
+      setPasswordChangeError(toErrorMessage(error))
+    } finally {
+      setIsPasswordChanging(false)
+    }
+  }
+
   return (
     <div className={`finance-app${activeMenu === 'tranzactii' ? ' finance-app--transactions' : ''}`} style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -4448,9 +4574,13 @@ function App() {
           {activeMenu === 'new-note' && editingTransactionId !== null ? 'Update Note' : MENU_TITLES[activeMenu]}
         </h1>
 
-        <div ref={menuContainerRef} style={{ position: 'relative' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div ref={menuContainerRef} style={{ position: 'relative' }}>
           <button
-            onClick={() => setIsCommandsOpen((prev) => !prev)}
+            onClick={() => {
+              setIsCommandsOpen((prev) => !prev)
+              setIsUserMenuOpen(false)
+            }}
             aria-label='Deschide meniul de comenzi'
             style={{
               width: '40px',
@@ -4654,8 +4784,64 @@ function App() {
                 {MENU_TITLES.comenzi}
               </button>
 
+              {authSession?.user && (
+                <>
+                  <div style={{ borderTop: '1px solid #eee', margin: '4px 0' }} />
+                  <button
+                    type='button'
+                    aria-expanded={isUserMenuOpen}
+                    onClick={() => setIsUserMenuOpen((open) => !open)}
+                    style={{
+                      textAlign: 'left',
+                      padding: '8px 10px',
+                      border: 'none',
+                      borderRadius: '6px',
+                      background: isUserMenuOpen ? '#e8f0ff' : 'transparent',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    User {isUserMenuOpen ? '−' : '+'}
+                  </button>
+                  {isUserMenuOpen && (
+                    <div style={{ display: 'grid', gap: '4px', paddingLeft: '8px' }}>
+                      <span style={{ padding: '4px 8px', color: '#555', fontSize: '13px', overflowWrap: 'anywhere' }}>
+                        {authSession.user.email}
+                      </span>
+                      <button
+                        type='button'
+                        onClick={() => {
+                          setIsCommandsOpen(false)
+                          setIsUserMenuOpen(false)
+                          setPasswordChangeError('')
+                          setPasswordChangeMessage('')
+                          setCurrentPasswordInput('')
+                          setNewPasswordInput('')
+                          setConfirmPasswordInput('')
+                          setIsPasswordDialogOpen(true)
+                        }}
+                        style={{ textAlign: 'left', padding: '8px 10px', border: 'none', borderRadius: '6px', background: 'transparent', cursor: 'pointer' }}
+                      >
+                        Schimba parola
+                      </button>
+                      <button
+                        type='button'
+                        onClick={() => {
+                          setIsCommandsOpen(false)
+                          setIsUserMenuOpen(false)
+                          void authClient.signOut()
+                        }}
+                        style={{ textAlign: 'left', padding: '8px 10px', border: 'none', borderRadius: '6px', background: 'transparent', cursor: 'pointer' }}
+                      >
+                        Iesire
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+
             </div>
           )}
+        </div>
         </div>
       </div>
 
@@ -6097,6 +6283,69 @@ function App() {
             </div>
           </div>
         )}
+        {isPasswordDialogOpen && (
+          <div
+            className='settings-edit-overlay'
+            role='presentation'
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget && !isPasswordChanging) setIsPasswordDialogOpen(false)
+            }}
+          >
+            <form className='settings-edit-dialog' role='dialog' aria-modal='true' aria-labelledby='change-password-title' onSubmit={(event) => void handleChangePassword(event)}>
+              <h2 id='change-password-title'>Schimba parola</h2>
+              {passwordChangeError && <p role='alert' className='settings-edit-error'>{passwordChangeError}</p>}
+              {passwordChangeMessage ? (
+                <p role='status' style={{ margin: 0, color: '#18794e' }}>{passwordChangeMessage}</p>
+              ) : (
+                <>
+                  <label>
+                    <span>Parola curenta</span>
+                    <input
+                      type='password'
+                      autoComplete='current-password'
+                      autoFocus
+                      required
+                      value={currentPasswordInput}
+                      onChange={(event) => setCurrentPasswordInput(event.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>Parola noua</span>
+                    <input
+                      type='password'
+                      autoComplete='new-password'
+                      minLength={8}
+                      required
+                      value={newPasswordInput}
+                      onChange={(event) => setNewPasswordInput(event.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <span>Confirma parola noua</span>
+                    <input
+                      type='password'
+                      autoComplete='new-password'
+                      minLength={8}
+                      required
+                      value={confirmPasswordInput}
+                      onChange={(event) => setConfirmPasswordInput(event.target.value)}
+                    />
+                  </label>
+                </>
+              )}
+              <div className='settings-edit-actions'>
+                {!passwordChangeMessage && (
+                  <button type='submit' disabled={isPasswordChanging}>
+                    {isPasswordChanging ? 'Se schimba...' : 'Salveaza'}
+                  </button>
+                )}
+                <button type='button' onClick={() => setIsPasswordDialogOpen(false)} disabled={isPasswordChanging}>
+                  {passwordChangeMessage ? 'Inchide' : 'Anuleaza'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
         {meterTariffsTarget && (
           <MeterTariffsDialog meter={meterTariffsTarget} onClose={() => setMeterTariffsTarget(null)} />
         )}
@@ -6187,6 +6436,20 @@ function App() {
       </section>
     </div>
   )
+}
+
+function App() {
+  const { data: session, isPending } = authClient.useSession()
+
+  if (isPending) {
+    return <AuthScreen />
+  }
+
+  if (!session) {
+    return <AuthScreen />
+  }
+
+  return <FinanceApp />
 }
 
 export default App

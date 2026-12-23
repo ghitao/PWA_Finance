@@ -8,6 +8,7 @@ import type {
 } from '../sqlite/localSqlite'
 import { currencyDateMatches, currencyDateTimestamp } from '../sqlite/currencyDate'
 import { selectLatestCurrencyRows, type LatestCurrencyRow } from '../sqlite/currencyRows'
+import { fetchWithAuth } from '../lib/auth'
 import { finishFixerLog, setFixerLogProviderError, startFixerLog } from './fixerLog'
 
 // In dev, VITE_DB_API_URL=/db-api goes through the Vite proxy (no CORS issues).
@@ -82,6 +83,7 @@ const DASHBOARD_CACHE_TTL_MS = 30_000
 const DASHBOARD_CACHE_MAX_ENTRIES = 256
 type DashboardCacheEntry = { promise: Promise<ItemsPage>; expiresAt: number | null }
 const dashboardRequests = new Map<string, DashboardCacheEntry>()
+const inFlightItemsPages = new Map<string, Promise<ItemsPage>>()
 
 function clearDashboardCache(): void {
   dashboardRequests.clear()
@@ -146,7 +148,21 @@ export async function getItems(request: GetItemsRequest, apiUrl: string = DB_API
   return (await getItemsPage(request, apiUrl)).rows
 }
 
-export async function getItemsPage(request: GetItemsRequest, apiUrl: string = DB_API_URL): Promise<ItemsPage> {
+export function getItemsPage(request: GetItemsRequest, apiUrl: string = DB_API_URL): Promise<ItemsPage> {
+  const key = JSON.stringify([apiUrl, getStoredDbApiKey().trim(), request])
+  const existingRequest = inFlightItemsPages.get(key)
+  if (existingRequest) return existingRequest
+
+  const requestPromise = fetchItemsPage(request, apiUrl)
+  inFlightItemsPages.set(key, requestPromise)
+  void requestPromise.then(
+    () => { if (inFlightItemsPages.get(key) === requestPromise) inFlightItemsPages.delete(key) },
+    () => { if (inFlightItemsPages.get(key) === requestPromise) inFlightItemsPages.delete(key) },
+  )
+  return requestPromise
+}
+
+async function fetchItemsPage(request: GetItemsRequest, apiUrl: string): Promise<ItemsPage> {
   const body: Record<string, unknown> = { action: 'getItems', table: request.table }
 
   if (request.search && request.search.trim().length > 0) {
@@ -189,7 +205,7 @@ export async function getItemsPage(request: GetItemsRequest, apiUrl: string = DB
     body.groupBy = request.groupBy
   }
 
-  const response = await fetch(apiUrl, {
+  const response = await fetchWithAuth(apiUrl, {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify(body),
@@ -912,7 +928,7 @@ async function writeTransaction(body: Record<string, unknown>, failMessage: stri
     cache.transactionsByRequest.clear()
   }
   try {
-    const response = await fetch(DB_API_URL, {
+    const response = await fetchWithAuth(DB_API_URL, {
       method: 'POST',
       headers: buildHeaders(),
       body: JSON.stringify(body),
@@ -946,7 +962,7 @@ export async function updateSettingEnabled(id: number, enabled: boolean): Promis
     throw new Error('Setarea nu are un ID valid.')
   }
   const settingsAtRequest = cache.settings
-  const response = await fetch(DB_API_URL, {
+  const response = await fetchWithAuth(DB_API_URL, {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify({ action: 'updateItem', table: 'settings', id, fields: { boEnabled: enabled ? '1' : '0' } }),
@@ -993,7 +1009,7 @@ export async function addSetting(fields: NewSettingFields): Promise<void> {
   if (!SETTINGS_TYPES.includes(type)) throw new Error('Categoria selectata nu este valida.')
   if (!fields.Name.trim()) throw new Error('Name nu poate fi gol.')
 
-  const response = await fetch(DB_API_URL, {
+  const response = await fetchWithAuth(DB_API_URL, {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify({
@@ -1030,7 +1046,7 @@ export async function addSetting(fields: NewSettingFields): Promise<void> {
 /** Deletes a settings row; the server must explicitly confirm success. */
 export async function deleteSetting(id: number): Promise<void> {
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Setarea nu are un ID valid.')
-  const response = await fetch(DB_API_URL, {
+  const response = await fetchWithAuth(DB_API_URL, {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify({ action: 'deleteItem', table: 'settings', id }),
@@ -1060,7 +1076,7 @@ export async function updateSettingDetails(id: number, fields: EditableSettingFi
   if (!SETTINGS_TYPES.includes(type)) throw new Error('Categoria selectata nu este valida.')
 
   const settingsAtRequest = cache.settings
-  const response = await fetch(DB_API_URL, {
+  const response = await fetchWithAuth(DB_API_URL, {
     method: 'POST',
     headers: buildHeaders(),
     body: JSON.stringify({ action: 'updateItem', table: 'settings', id, fields: { ...fields, Type: fields.Type.trim() } }),
@@ -1170,6 +1186,17 @@ async function loadDistinctTransactionValues(settingsMenu: SettingsMenuValues): 
   }
 }
 
+export async function getRemoteTransactionFilterValues(): Promise<{ types: string[]; events: string[] }> {
+  if (!cache.distinctLoaded) {
+    const settingsMenu = await loadRemoteSettings()
+    await loadDistinctTransactionValues(settingsMenu)
+  }
+  return {
+    types: distinctSorted([...cache.availableTrTypes]),
+    events: distinctSorted([...cache.availableTrEvents]),
+  }
+}
+
 type PreviewMeta = {
   offset: number
   limit: number
@@ -1209,33 +1236,6 @@ function buildTransactionsPreview(
     sumRefScope: meta.sumRefTotal !== undefined ? 'all' : 'page',
     ...extras,
   }
-}
-
-async function sumFilteredTransactions(request: Omit<GetItemsRequest, 'page' | 'limit'>): Promise<{ base: number; ref: number }> {
-  let base = 0
-  let ref = 0
-  const limit = DB_API_MAX_LIMIT
-
-  for (let page = 1; ; page += 1) {
-    const result = await loadRemoteTransactions({
-      ...request,
-      page,
-      limit,
-      sumBy: ['trValueBase', 'trValueRef'],
-    })
-    for (const row of result.rows) {
-      base += toNumber(getField(row, 'trValueBase', 'trValue_Base'))
-      ref += toNumber(getField(row, 'trValueRef', 'trValue_Ref'))
-    }
-
-    if (result.totalPages !== undefined ? page >= result.totalPages
-      : result.totalRows !== undefined ? page * limit >= result.totalRows
-        : result.rows.length < limit) {
-      break
-    }
-  }
-
-  return { base, ref }
 }
 
 // ---------- dashboard: monthly totals ----------
@@ -1354,9 +1354,19 @@ export async function getExpenseDestinationTotals(
 
 // ---------- public entry point (same shape as inspectLocalSqlite) ----------
 
-export async function inspectRemoteDb(options: InspectLocalSqliteOptions = {}): Promise<LocalSqliteInfo> {
+export async function inspectRemoteDb(
+  options: InspectLocalSqliteOptions = {},
+  includeTransactions = true,
+): Promise<LocalSqliteInfo> {
   const settingsMenu = await loadRemoteSettings()
-  await loadDistinctTransactionValues(settingsMenu)
+  if (!includeTransactions) {
+    return {
+      sqliteVersion: 'remote API (db-api)',
+      tableNames: ['settings', 'transactions'],
+      latestTransactions: null,
+      settingsMenu,
+    }
+  }
 
   // Same semantics as local mode: To is only applied when From is set; empty To = everything after From.
   const startDate = dayToEpochMs(options.transactionsFromDate, 'start')
@@ -1392,13 +1402,9 @@ export async function inspectRemoteDb(options: InspectLocalSqliteOptions = {}): 
     page,
     sumBy: ['trValueBase', 'trValueRef'],
   })
+  // Missing server aggregates stay scoped to the current page; never scan all transactions client-side.
   let sumBaseTotal = currentPage.sumTotals?.trValueBase
   let sumRefTotal = currentPage.sumTotals?.trValueRef
-  if (sumBaseTotal === undefined || sumRefTotal === undefined) {
-    const filteredSums = await sumFilteredTransactions(baseRequest)
-    sumBaseTotal ??= filteredSums.base
-    sumRefTotal ??= filteredSums.ref
-  }
 
   let hasMore: boolean
   if (currentPage.totalPages !== undefined) {
