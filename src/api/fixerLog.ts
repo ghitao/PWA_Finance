@@ -1,6 +1,7 @@
 export type FixerLogEntry = {
   id: number
   requestedAt: number
+  provider: 'Frankfurter' | 'Fixer.io'
   date: string
   base: string
   currencies: readonly string[]
@@ -21,7 +22,7 @@ function loadEntries(): FixerLogEntry[] {
     const restored: FixerLogEntry[] = []
     for (const value of stored) {
       if (!value || typeof value !== 'object') continue
-      const { id, requestedAt, date, base, currencies, status, providerErrorCode } = value
+      const { id, requestedAt, provider, date, base, currencies, status, providerErrorCode } = value
       if (!Number.isSafeInteger(id) || id <= 0 || ids.has(id) ||
         !Number.isSafeInteger(requestedAt) || requestedAt < 0 || requestedAt > 8640000000000000 ||
         typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
@@ -30,7 +31,9 @@ function loadEntries(): FixerLogEntry[] {
         !(Number.isInteger(status) && status >= 100 && status <= 599) &&
           status !== 'pending' && status !== 'network-error' && status !== 'unknown') continue
       const entry: FixerLogEntry = {
-        id, requestedAt, date, base, currencies: [...currencies],
+        id, requestedAt,
+        provider: provider === 'Frankfurter' || provider === 'Fixer.io' ? provider : 'Fixer.io',
+        date, base, currencies: [...currencies],
         status: status === 'pending' ? 'unknown' : status,
       }
       if (Number.isSafeInteger(providerErrorCode) && providerErrorCode >= 0) entry.providerErrorCode = providerErrorCode
@@ -67,9 +70,9 @@ export function subscribeFixerLog(listener: () => void): () => void {
   return () => { listeners.delete(listener) }
 }
 
-export function startFixerLog(date: string, base: string, currencies: readonly string[]): number {
+export function startFixerLog(provider: FixerLogEntry['provider'], date: string, base: string, currencies: readonly string[]): number {
   const id = nextId++
-  entries = [{ id, requestedAt: Date.now(), date, base, currencies: [...currencies], status: 'pending' as const }, ...entries].slice(0, MAX_ENTRIES)
+  entries = [{ id, requestedAt: Date.now(), provider, date, base, currencies: [...currencies], status: 'pending' as const }, ...entries].slice(0, MAX_ENTRIES)
   notify()
   return id
 }

@@ -60,7 +60,7 @@ const MENU_TITLES: Record<MenuItem, string> = {
   meters: 'Meters',
   setari: 'Settings',
   comenzi: 'Commands',
-  'fixer-log': 'FixerLog',
+  'fixer-log': 'Rate Log',
   history: 'History',
   sankey: 'Sankey',
 }
@@ -528,7 +528,7 @@ function FixerLogView() {
     <div className='fixer-log'>
       <p className='fixer-log__note'>Last 10 requests, saved on this browser when storage is available.</p>
       {entries.length === 0 ? (
-        <p>No Fixer requests recorded.</p>
+        <p>No exchange-rate requests recorded.</p>
       ) : (
         <ol className='fixer-log__list'>
           {entries.map((entry) => (
@@ -536,9 +536,10 @@ function FixerLogView() {
               <dl className='fixer-log__fields'>
                 <div><dt>Request time</dt><dd><time dateTime={new Date(entry.requestedAt).toISOString()}>{formatter.format(entry.requestedAt)}</time></dd></div>
                 <div><dt>Rate date</dt><dd><time dateTime={entry.date}>{entry.date}</time></dd></div>
+                <div><dt>Provider</dt><dd>{entry.provider}</dd></div>
                 <div><dt>Base</dt><dd>{entry.base}</dd></div>
                 <div><dt>Currencies</dt><dd>{entry.currencies.join(', ')}</dd></div>
-                <div><dt>Response</dt><dd>{typeof entry.status === 'number' ? `HTTP ${entry.status}` : entry.status === 'pending' ? 'Pending' : entry.status === 'unknown' ? 'Unknown (page reloaded)' : 'Network error'}{entry.providerErrorCode !== undefined && ` (Fixer ${entry.providerErrorCode})`}</dd></div>
+                <div><dt>Response</dt><dd>{typeof entry.status === 'number' ? `HTTP ${entry.status}` : entry.status === 'pending' ? 'Pending' : entry.status === 'unknown' ? 'Unknown (page reloaded)' : 'Network error'}{entry.providerErrorCode !== undefined && ` (Fixer error ${entry.providerErrorCode})`}</dd></div>
               </dl>
             </li>
           ))}

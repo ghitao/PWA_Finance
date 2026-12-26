@@ -400,44 +400,126 @@ async function flushCurrencyBatch(batchKey: string, batch: RateBatch): Promise<v
   }
 }
 
-/** Fetch all missing rates together and confirm each database write before using it. */
-async function fetchCurrencyBatch(items: PendingRate[], day: string, fixerKey: string): Promise<void> {
-  const date = currencyDateTimestamp(day)
-  if (!fixerKey.trim()) throw new Error('Lipseste cheia FixerIO_Key din Settings.')
-  const url = new URL(`https://data.fixer.io/api/${day}`)
-  url.searchParams.set('access_key', fixerKey.trim())
+async function fetchFrankfurterRates(day: string, currencies: string[]): Promise<Map<string, number>> {
+  const logId = startFixerLog('Frankfurter', day, 'EUR', currencies)
+  const url = new URL('https://api.frankfurter.dev/v2/rates')
+  url.searchParams.set('date', day)
   url.searchParams.set('base', 'EUR')
-  const currencies = items.map((item) => item.code).sort()
-  url.searchParams.set('symbols', currencies.join(','))
-  const logId = startFixerLog(day, 'EUR', currencies)
+  url.searchParams.set('quotes', currencies.join(','))
+
   let response: Response
   try {
     response = await fetch(url, { cache: 'no-store', referrerPolicy: 'no-referrer' })
   } catch {
     finishFixerLog(logId, 'network-error')
-    throw new Error('Fixer.io nu poate fi accesat prin HTTPS din browser. Verifica reteaua, CORS si abonamentul Fixer.')
+    throw new Error('Frankfurter nu poate fi accesat prin HTTPS din browser.')
+  }
+  finishFixerLog(logId, response.status)
+  if (!response.ok) throw new Error(`Frankfurter a raspuns cu HTTP ${response.status}.`)
+
+  let payload: unknown
+  try {
+    payload = await response.json()
+  } catch {
+    throw new Error('Frankfurter a returnat un raspuns invalid.')
+  }
+  if (!Array.isArray(payload)) throw new Error('Frankfurter a returnat un format de raspuns invalid.')
+
+  const requested = new Set(currencies)
+  const rates = new Map<string, number>()
+  for (const value of payload) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+    const row = value as Record<string, unknown>
+    const code = String(row.quote ?? '').trim().toUpperCase()
+    const rate = toOptionalNumber(row.rate)
+    if (row.date === day && String(row.base ?? '').trim().toUpperCase() === 'EUR' &&
+      requested.has(code) && rate !== undefined && rate > 0) {
+      rates.set(code, rate)
+    }
+  }
+
+  const missing = currencies.filter((code) => !rates.has(code))
+  if (missing.length) throw new Error(`Frankfurter nu a returnat cursuri valide pentru: ${missing.join(', ')}.`)
+  return rates
+}
+
+async function fetchFixerRates(day: string, currencies: string[], fixerKey: string): Promise<Map<string, number>> {
+  if (!fixerKey.trim()) throw new Error('Lipseste cheia FixerIO_Key din Settings.')
+  const url = new URL(`https://data.fixer.io/api/${day}`)
+  url.searchParams.set('access_key', fixerKey.trim())
+  url.searchParams.set('base', 'EUR')
+  url.searchParams.set('symbols', currencies.join(','))
+  const logId = startFixerLog('Fixer.io', day, 'EUR', currencies)
+
+  let response: Response
+  try {
+    response = await fetch(url, { cache: 'no-store', referrerPolicy: 'no-referrer' })
+  } catch {
+    finishFixerLog(logId, 'network-error')
+    throw new Error('Fixer.io nu poate fi accesat prin HTTPS din browser.')
   }
   finishFixerLog(logId, response.status)
   if (!response.ok) throw new Error(`Fixer.io a raspuns cu HTTP ${response.status}.`)
-  let payload: { success?: boolean; date?: string; base?: string; rates?: Record<string, unknown>; error?: { code?: number } }
+
+  let payload: unknown
   try {
     payload = await response.json()
   } catch {
     throw new Error('Fixer.io a returnat un raspuns invalid.')
   }
-  if (payload?.success !== true) {
-    if (typeof payload?.error?.code === 'number' && Number.isFinite(payload.error.code)) {
-      setFixerLogProviderError(logId, payload.error.code)
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Fixer.io a returnat un format de raspuns invalid.')
+  }
+
+  const result = payload as {
+    success?: unknown
+    date?: unknown
+    base?: unknown
+    rates?: unknown
+    error?: { code?: unknown }
+  }
+  if (result.success !== true) {
+    if (typeof result.error?.code === 'number' && Number.isFinite(result.error.code)) {
+      setFixerLogProviderError(logId, result.error.code)
     }
-    throw new Error(`Fixer.io a refuzat cererea${payload?.error?.code ? ` (cod ${payload.error.code})` : ''}.`)
+    throw new Error(`Fixer.io a refuzat cererea${result.error?.code ? ` (cod ${String(result.error.code)})` : ''}.`)
   }
-  if (payload.date !== day || payload.base?.toUpperCase() !== 'EUR') {
-    throw new Error(`Fixer.io a returnat o data sau o moneda de baza invalida pentru ${day}.`)
+  if (result.date !== day || String(result.base ?? '').toUpperCase() !== 'EUR' ||
+    !result.rates || typeof result.rates !== 'object' || Array.isArray(result.rates)) {
+    throw new Error(`Fixer.io a returnat o data, moneda de baza sau cursuri invalide pentru ${day}.`)
   }
+
+  const values = result.rates as Record<string, unknown>
+  const rates = new Map<string, number>()
+  for (const code of currencies) {
+    const rate = toOptionalNumber(values[code])
+    if (rate === undefined || rate <= 0) throw new Error(`Fixer.io a returnat un curs invalid pentru EUR/${code} la ${day}.`)
+    rates.set(code, rate)
+  }
+  return rates
+}
+
+/** Fetch rates from Frankfurter first, use Fixer.io only as a fallback, then persist them. */
+async function fetchCurrencyBatch(items: PendingRate[], day: string, fixerKey: string): Promise<void> {
+  const date = currencyDateTimestamp(day)
+  const currencies = [...new Set(items.map((item) => item.code))].sort()
+  let rates: Map<string, number>
+  try {
+    rates = await fetchFrankfurterRates(day, currencies)
+  } catch (frankfurterError) {
+    try {
+      rates = await fetchFixerRates(day, currencies, fixerKey)
+    } catch (fixerError) {
+      const frankfurterMessage = frankfurterError instanceof Error ? frankfurterError.message : String(frankfurterError)
+      const fixerMessage = fixerError instanceof Error ? fixerError.message : String(fixerError)
+      throw new Error(`${frankfurterMessage} Fallback Fixer.io esuat: ${fixerMessage}`)
+    }
+  }
+
   await Promise.all(items.map(async (item) => {
     try {
-      const value = toOptionalNumber(payload.rates?.[item.code])
-      if (value === undefined || value <= 0) throw new Error(`Fixer.io a returnat un curs invalid pentru EUR/${item.code} la ${day}.`)
+      const value = rates.get(item.code)
+      if (value === undefined) throw new Error(`Lipseste cursul EUR/${item.code} pentru ${day}.`)
       await writeTransaction({ action: 'addItem', table: 'currencies', fields: {
         Currency: item.code, refCurrency: 'EUR', Date: String(date), Value: String(value),
       } }, 'Cursul valutar nu a fost salvat')
