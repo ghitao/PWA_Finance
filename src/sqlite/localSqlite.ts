@@ -204,6 +204,111 @@ export async function getLocalExpenseDestinationTotals(
   }
 }
 
+export type LocalBudgetDestinationTotal = {
+  name: string
+  incomeBase: number
+  incomeRef: number
+  expenseBase: number
+  expenseRef: number
+  incomeBudgetBase: number
+  incomeBudgetRef: number
+  expenseBudgetBase: number
+  expenseBudgetRef: number
+  hasIncome: boolean
+  hasExpense: boolean
+  hasIncomeBudget: boolean
+  hasExpenseBudget: boolean
+}
+
+/** Sums local INCOME/EXPENSE and subtype-specific BUDGET transactions by trDestination. */
+export async function getLocalBudgetDestinationTotals(
+  file: File,
+  includeAssetExpenses = false,
+  fromDate?: string,
+  toDate?: string,
+): Promise<LocalBudgetDestinationTotal[]> {
+  const SQL = await getSqlJs()
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  if (!hasSqliteHeader(bytes)) throw new Error('Fisierul selectat nu are antet SQLite valid.')
+  const db = new SQL.Database(bytes)
+  try {
+    const tableNames = db.exec("SELECT name FROM sqlite_master WHERE type='table';")[0]?.values
+      .map((row) => String(row[0] ?? ''))
+      .filter(Boolean) ?? []
+    const tableName = tableNames.find((name) => name.toLowerCase() === 'transactions')
+    if (!tableName) return []
+
+    const columnNames = getColumnNamesFromPragma(db.exec(`PRAGMA table_info(${quoteIdentifier(tableName)});`))
+    const findColumn = (expected: string) => columnNames.find((name) => name.toLowerCase() === expected)
+    const typeColumn = findColumn('trtype')
+    const subTypeColumn = findColumn('trsubtype')
+    const destinationColumn = findColumn('trdestination')
+    if (!typeColumn || !destinationColumn) return []
+    if (!subTypeColumn) throw new Error('Coloana trSubType lipseste din transactions; nu se pot separa bugetele Income si Expense.')
+    const dateColumn = findColumn('trdate')
+    if ((fromDate?.trim() || toDate?.trim()) && !dateColumn) {
+      throw new Error('Coloana trDate lipseste din transactions; nu se poate filtra bugetul pe luna.')
+    }
+
+    const baseExpression = trValueBaseDestinationExpression(columnNames)
+    const refExpression = trValueRefDestinationExpression(columnNames)
+    const remindColumn = findColumn('boremindme')
+    const typeExpression = `UPPER(TRIM(${quoteIdentifier(typeColumn)}))`
+    const subTypeExpression = `UPPER(TRIM(${quoteIdentifier(subTypeColumn)}))`
+    const filters = [`${typeExpression} IN ('INCOME', 'EXPENSE', 'BUDGET')`]
+    if (dateColumn && fromDate?.trim()) {
+      const dateExpression = `date(CASE WHEN typeof(${quoteIdentifier(dateColumn)}) IN ('integer', 'real') THEN datetime(CASE WHEN CAST(${quoteIdentifier(dateColumn)} AS REAL) > 9999999999 THEN CAST(${quoteIdentifier(dateColumn)} AS REAL) / 1000 ELSE CAST(${quoteIdentifier(dateColumn)} AS REAL) END, 'unixepoch') ELSE datetime(CAST(${quoteIdentifier(dateColumn)} AS TEXT)) END)`
+      filters.push(`${dateExpression} >= date(${quoteSqlString(fromDate.trim())})`)
+      if (toDate?.trim()) filters.push(`${dateExpression} <= date(${quoteSqlString(toDate.trim())})`)
+    }
+    if (!includeAssetExpenses && remindColumn) {
+      filters.push(`TRIM(CAST(${quoteIdentifier(remindColumn)} AS TEXT)) IN ('0', '')`)
+    }
+    const sumForType = (type: string, expression: string, subType?: string) => expression
+      ? `COALESCE(SUM(CASE WHEN ${typeExpression} = '${type}'${subType ? ` AND ${subTypeExpression} = '${subType}'` : ''} THEN ${expression} ELSE 0 END), 0)`
+      : '0'
+    const countForType = (type: string, subType?: string) =>
+      `SUM(CASE WHEN ${typeExpression} = '${type}'${subType ? ` AND ${subTypeExpression} = '${subType}'` : ''} THEN 1 ELSE 0 END)`
+    const rows = db.exec(
+      `SELECT TRIM(CAST(${quoteIdentifier(destinationColumn)} AS TEXT)) AS destination,
+        ${sumForType('INCOME', baseExpression)} AS incomeBase,
+        ${sumForType('INCOME', refExpression)} AS incomeRef,
+        ${sumForType('EXPENSE', baseExpression)} AS expenseBase,
+        ${sumForType('EXPENSE', refExpression)} AS expenseRef,
+        ${sumForType('BUDGET', baseExpression, 'INCOME')} AS incomeBudgetBase,
+        ${sumForType('BUDGET', refExpression, 'INCOME')} AS incomeBudgetRef,
+        ${sumForType('BUDGET', baseExpression, 'EXPENSE')} AS expenseBudgetBase,
+        ${sumForType('BUDGET', refExpression, 'EXPENSE')} AS expenseBudgetRef,
+        ${countForType('INCOME')} AS incomeCount,
+        ${countForType('EXPENSE')} AS expenseCount,
+        ${countForType('BUDGET', 'INCOME')} AS incomeBudgetCount,
+        ${countForType('BUDGET', 'EXPENSE')} AS expenseBudgetCount
+      FROM ${quoteIdentifier(tableName)}
+      WHERE ${filters.join(' AND ')}
+      GROUP BY TRIM(CAST(${quoteIdentifier(destinationColumn)} AS TEXT));`,
+    )[0]?.values ?? []
+    return rows
+      .map(([name, incomeBase, incomeRef, expenseBase, expenseRef, incomeBudgetBase, incomeBudgetRef, expenseBudgetBase, expenseBudgetRef, incomeCount, expenseCount, incomeBudgetCount, expenseBudgetCount]) => ({
+        name: String(name ?? '').trim(),
+        incomeBase: Number(incomeBase) || 0,
+        incomeRef: Number(incomeRef) || 0,
+        expenseBase: Number(expenseBase) || 0,
+        expenseRef: Number(expenseRef) || 0,
+        incomeBudgetBase: Number(incomeBudgetBase) || 0,
+        incomeBudgetRef: Number(incomeBudgetRef) || 0,
+        expenseBudgetBase: Number(expenseBudgetBase) || 0,
+        expenseBudgetRef: Number(expenseBudgetRef) || 0,
+        hasIncome: Number(incomeCount) > 0,
+        hasExpense: Number(expenseCount) > 0,
+        hasIncomeBudget: Number(incomeBudgetCount) > 0,
+        hasExpenseBudget: Number(expenseBudgetCount) > 0,
+      }))
+      .filter((item) => item.name)
+  } finally {
+    db.close()
+  }
+}
+
 /** Local files are read-only; a missing historical rate cannot be persisted to them. */
 export async function getLocalCurrencyRate(file: File, currency: string, day: string): Promise<CurrencyRate> {
   currencyDateTimestamp(day)

@@ -1395,6 +1395,89 @@ export type ExpenseDestinationTotal = {
   budgetRef: number
 }
 
+export type BudgetDestinationTotal = {
+  name: string
+  incomeBase: number
+  incomeRef: number
+  expenseBase: number
+  expenseRef: number
+  incomeBudgetBase: number
+  incomeBudgetRef: number
+  expenseBudgetBase: number
+  expenseBudgetRef: number
+  hasIncome: boolean
+  hasExpense: boolean
+  hasIncomeBudget: boolean
+  hasExpenseBudget: boolean
+}
+
+/** Requests monthly INCOME/EXPENSE totals and subtype-specific BUDGET sums by trDestination. */
+export async function getBudgetDestinationTotals(
+  includeAssetExpenses = false,
+  fromDate?: string,
+  toDate?: string,
+): Promise<BudgetDestinationTotal[]> {
+  const startDate = dayToEpochMs(fromDate, 'start')
+  const endDate = fromDate ? dayToEpochMs(toDate, 'end') : undefined
+  const loadType = (trType: 'INCOME' | 'EXPENSE' | 'BUDGET', trSubType?: 'INCOME' | 'EXPENSE') => {
+    const filters: Record<string, string> = { trType }
+    if (trSubType) filters.trSubType = trSubType
+    if (!includeAssetExpenses) filters.boRemindMe = '0'
+    return getDashboardItemsPage({
+      table: 'transactions',
+      filters,
+      groupBy: 'trDestination',
+      sumBy: ['trValueBase_Dest', 'trValueRef_Dest'],
+      startDate,
+      endDate,
+    })
+  }
+  const [incomes, expenses, incomeBudgets, expenseBudgets] = await Promise.all([
+    loadType('INCOME'),
+    loadType('EXPENSE'),
+    loadType('BUDGET', 'INCOME'),
+    loadType('BUDGET', 'EXPENSE'),
+  ])
+  const totals = new Map<string, BudgetDestinationTotal>()
+  const typeRows = [
+    { rows: incomes.rows, key: 'income' as const },
+    { rows: expenses.rows, key: 'expense' as const },
+    { rows: incomeBudgets.rows, key: 'incomeBudget' as const },
+    { rows: expenseBudgets.rows, key: 'expenseBudget' as const },
+  ]
+
+  for (const { rows, key } of typeRows) {
+    for (const row of rows) {
+      const name = toText(getField(row, 'trDestination')).trim()
+      if (!name) continue
+      const total = totals.get(name) ?? {
+        name,
+        incomeBase: 0,
+        incomeRef: 0,
+        expenseBase: 0,
+        expenseRef: 0,
+        incomeBudgetBase: 0,
+        incomeBudgetRef: 0,
+        expenseBudgetBase: 0,
+        expenseBudgetRef: 0,
+        hasIncome: false,
+        hasExpense: false,
+        hasIncomeBudget: false,
+        hasExpenseBudget: false,
+      }
+      total[`${key}Base`] = toNumber(getField(row, 'sum_trValueBase_Dest', 'sum_trValueBase', 'trValueBase_Dest', 'trValueBase'))
+      total[`${key}Ref`] = toNumber(getField(row, 'sum_trValueRef_Dest', 'sum_trValueRef', 'trValueRef_Dest', 'trValueRef'))
+      if (key === 'income') total.hasIncome = true
+      else if (key === 'expense') total.hasExpense = true
+      else if (key === 'incomeBudget') total.hasIncomeBudget = true
+      else total.hasExpenseBudget = true
+      totals.set(name, total)
+    }
+  }
+
+  return [...totals.values()]
+}
+
 /** Requests server-side EXPENSE and BUDGET sums grouped by trDestination. */
 export async function getExpenseDestinationTotals(
   includeAssetExpenses = false,

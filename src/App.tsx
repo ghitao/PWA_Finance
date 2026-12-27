@@ -1,7 +1,7 @@
 import { type ChangeEvent, type FormEvent, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { formatAmountInput, parseAmount, serializeAmount } from './amount'
-import { getLatestLocalCurrencyRows, getLocalCurrencyRate, getLocalExpenseDestinationTotals, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
+import { getLatestLocalCurrencyRows, getLocalBudgetDestinationTotals, getLocalCurrencyRate, getLocalExpenseDestinationTotals, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
 import { currencyDateTimestamp } from './sqlite/currencyDate'
 import type { LatestCurrencyRow } from './sqlite/currencyRows'
 import { getFixerLog, subscribeFixerLog } from './api/fixerLog'
@@ -10,6 +10,7 @@ import {
   clearRemoteDbCache,
   DB_API_URL,
   getAccountTotals,
+  getBudgetDestinationTotals,
   getExpenseDestinationTotals,
   getRemoteTransactionFilterValues,
   getLatestRemoteCurrencyRows,
@@ -51,12 +52,13 @@ declare const __BUILD_DATE__: string
 declare const __GIT_COMMIT__: string
 declare const __GIT_DIRTY__: boolean
 
-type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'meters' | 'setari' | 'new-note' | 'fixer-log' | 'history' | 'sankey'
+type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'budget' | 'meters' | 'setari' | 'new-note' | 'fixer-log' | 'history' | 'sankey'
 const MENU_TITLES: Record<MenuItem, string> = {
   'new-note': 'New Note',
   dashboard: 'Dashboard',
   tranzactii: 'Transactions',
   expenses: 'Expenses',
+  budget: 'Budget',
   meters: 'Meters',
   setari: 'Settings',
   comenzi: 'Commands',
@@ -665,6 +667,213 @@ function PeriodTotalsWidget({
     </div>
   )
 }
+
+type BudgetDestinationRow = Awaited<ReturnType<typeof getBudgetDestinationTotals>>[number]
+
+function BudgetSection({
+  title,
+  actualLabel,
+  rows,
+  currency,
+  actualKey,
+  onCategoryClick,
+}: {
+  title: string
+  actualLabel: 'Income' | 'Expense'
+  rows: BudgetDestinationRow[]
+  currency: 'base' | 'reference'
+  actualKey: 'income' | 'expense'
+  onCategoryClick: (category: string) => void
+}) {
+  const budgetKey = actualKey === 'income' ? 'incomeBudget' : 'expenseBudget'
+  const amountFor = (base: number, ref: number) => {
+    const magnitude = Math.abs(currency === 'base' ? base : ref)
+    return actualKey === 'expense' ? -magnitude : magnitude
+  }
+  const budgetTotal = rows.reduce((sum, row) => sum + amountFor(row[`${budgetKey}Base`], row[`${budgetKey}Ref`]), 0)
+  const actualTotal = rows.reduce((sum, row) => sum + amountFor(row[`${actualKey}Base`], row[`${actualKey}Ref`]), 0)
+  const renderAmount = (amount: number) => PERIOD_TOTAL_FORMATTER.format(amount)
+  const differenceFor = (budget: number, actual: number) => actual - budget
+  const differenceClass = (difference: number) =>
+    difference > 0 ? 'budget-table__row--positive' : difference < 0 ? 'budget-table__row--negative' : ''
+
+  return (
+    <section className='budget-section'>
+      <h2>{title}</h2>
+      <div className='budget-table-scroll'>
+        <table className='budget-table'>
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th>Budget</th>
+              <th>{actualLabel}</th>
+              <th>Delta</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => {
+              const rowBudget = amountFor(row[`${budgetKey}Base`], row[`${budgetKey}Ref`])
+              const rowActual = amountFor(row[`${actualKey}Base`], row[`${actualKey}Ref`])
+              const difference = differenceFor(rowBudget, rowActual)
+              return (
+                <tr
+                  key={row.name}
+                  className={differenceClass(difference)}
+                  tabIndex={0}
+                  aria-label={`Open transactions for ${row.name}`}
+                  onClick={() => onCategoryClick(row.name)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      onCategoryClick(row.name)
+                    }
+                  }}
+                  style={{ cursor: 'pointer' }}
+                >
+                  <td>{row.name}</td>
+                  <td>{renderAmount(rowBudget)}</td>
+                  <td>{renderAmount(rowActual)}</td>
+                  <td>{renderAmount(difference)}</td>
+                </tr>
+              )
+            })}
+            <tr className={`budget-table__subtotal ${differenceClass(differenceFor(budgetTotal, actualTotal))}`}>
+              <th scope='row'>Subtotal {title}</th>
+              <td>{renderAmount(budgetTotal)}</td>
+              <td>{renderAmount(actualTotal)}</td>
+              <td>{renderAmount(differenceFor(budgetTotal, actualTotal))}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+}
+
+function BudgetWidget({
+  isRemote,
+  file,
+  generation,
+  includeAssetExpenses,
+  currencies,
+  onCategoryClick,
+}: {
+  isRemote: boolean
+  file: File | null
+  generation: number
+  includeAssetExpenses: boolean
+  currencies: CurrencyLabels
+  onCategoryClick: (category: string, fromDate: string, toDate: string) => void
+}) {
+  const [cursor, setCursor] = useState(() => {
+    const now = new Date()
+    return { year: now.getFullYear(), month: now.getMonth() }
+  })
+  const [totals, setTotals] = useState<BudgetDestinationRow[]>([])
+  const [currency, setCurrency] = useState<'base' | 'reference'>('reference')
+  const [error, setError] = useState('')
+  const [isLoading, setIsLoading] = useState(false)
+
+  useEffect(() => {
+    if (!isRemote && !file) {
+      setTotals([])
+      setError('')
+      setIsLoading(false)
+      return
+    }
+    let cancelled = false
+    setIsLoading(true)
+    setError('')
+    const fromDate = getLocalDateInputValueFromDate(new Date(cursor.year, cursor.month, 1))
+    const toDate = getLocalDateInputValueFromDate(new Date(cursor.year, cursor.month + 1, 0))
+    const request = isRemote
+      ? getBudgetDestinationTotals(includeAssetExpenses, fromDate, toDate)
+      : getLocalBudgetDestinationTotals(file!, includeAssetExpenses, fromDate, toDate)
+    request.then((result) => {
+      if (!cancelled) setTotals(result)
+    }).catch((requestError: unknown) => {
+      if (!cancelled) {
+        setTotals([])
+        setError(toErrorMessage(requestError))
+      }
+    }).finally(() => {
+      if (!cancelled) setIsLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [isRemote, file, generation, includeAssetExpenses, cursor])
+
+  const shift = (delta: number) => {
+    setCursor((previous) => {
+      const next = new Date(previous.year, previous.month + delta, 1)
+      return { year: next.getFullYear(), month: next.getMonth() }
+    })
+  }
+  const monthLabel = new Intl.DateTimeFormat('ro-RO', { month: 'long', year: 'numeric' })
+    .format(new Date(cursor.year, cursor.month, 1))
+  const fromDate = getLocalDateInputValueFromDate(new Date(cursor.year, cursor.month, 1))
+  const toDate = getLocalDateInputValueFromDate(new Date(cursor.year, cursor.month + 1, 0))
+  const incomeRows = totals
+    .filter((row) => row.hasIncome || row.hasIncomeBudget)
+    .sort((a, b) => a.name.localeCompare(b.name))
+  const selectedAmount = (base: number, ref: number) => Math.abs(currency === 'base' ? base : ref)
+  const expenseRows = totals
+    .filter((row) => row.hasExpense || row.hasExpenseBudget)
+    .sort((a, b) =>
+      selectedAmount(b.expenseBudgetBase, b.expenseBudgetRef) - selectedAmount(a.expenseBudgetBase, a.expenseBudgetRef) ||
+      selectedAmount(b.expenseBase, b.expenseRef) - selectedAmount(a.expenseBase, a.expenseRef) ||
+      a.name.localeCompare(b.name),
+    )
+
+  return (
+    <div className='budget-widget'>
+      <div className='monthly-widget'>
+        <div className='monthly-widget__header'>
+          <button type='button' className='monthly-widget__arrow' aria-label='Perioada anterioara' onClick={() => shift(-1)}>‹</button>
+          <div className='monthly-widget__title'>
+            <strong>Monthly</strong>
+            <span>{monthLabel}</span>
+          </div>
+          <button type='button' className='monthly-widget__arrow' aria-label='Perioada urmatoare' onClick={() => shift(1)}>›</button>
+        </div>
+        <div className='budget-currency-toggle' role='group' aria-label='Currency'>
+          <button type='button' aria-pressed={currency === 'base'} onClick={() => setCurrency('base')}>
+            Base ({currencies.base})
+          </button>
+          <button type='button' aria-pressed={currency === 'reference'} onClick={() => setCurrency('reference')}>
+            Reference ({currencies.ref})
+          </button>
+        </div>
+        {!isRemote && !file && <p className='monthly-widget__note'>Conecteaza-te la o baza (Comenzi) ca sa vezi bugetul.</p>}
+        {error && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
+      </div>
+      {(isRemote || file) && (
+        <>
+          <div className={`monthly-widget${isLoading ? ' budget-widget__loading' : ''}`}>
+            <BudgetSection
+              title='Income'
+              actualLabel='Income'
+              rows={incomeRows}
+              currency={currency}
+              actualKey='income'
+              onCategoryClick={(category) => onCategoryClick(category, fromDate, toDate)}
+            />
+          </div>
+          <div className={`monthly-widget${isLoading ? ' budget-widget__loading' : ''}`}>
+            <BudgetSection
+              title='Expenses'
+              actualLabel='Expense'
+              rows={expenseRows}
+              currency={currency}
+              actualKey='expense'
+              onCategoryClick={(category) => onCategoryClick(category, fromDate, toDate)}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 // Dashboard widget: value (sum trValueBase / trValueRef where trSource = account) for each enabled account.
 
 type SankeyAmount = { base: number; ref: number }
@@ -3581,7 +3790,10 @@ function FinanceApp() {
       setAvailableTrTypes(dbInfo.latestTransactions?.availableTrTypes ?? [])
       setAvailableTrEvents(dbInfo.latestTransactions?.availableTrEvents ?? [])
       setAvailableAccounts(dbInfo.latestTransactions?.availableAccounts ?? [])
-      setAvailableCategories(dbInfo.latestTransactions?.availableCategories ?? [])
+      setAvailableCategories([...new Set([
+        ...(dbInfo.latestTransactions?.availableCategories ?? []),
+        ...(activeCategoryFilter ? [activeCategoryFilter] : []),
+      ])].sort((a, b) => a.localeCompare(b)))
       setTransactionsOffset(dbInfo.latestTransactions?.offset ?? 0)
       setTransactionsTotalRows(dbInfo.latestTransactions?.totalRows ?? 0)
       setSumTrValueBase(dbInfo.latestTransactions?.sumTrValueBase ?? 0)
@@ -4569,7 +4781,7 @@ function FinanceApp() {
   }
 
   return (
-    <div className={`finance-app${activeMenu === 'tranzactii' ? ' finance-app--transactions' : ''}`} style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
+    <div className={`finance-app${activeMenu === 'tranzactii' ? ' finance-app--transactions' : ''}${activeMenu === 'budget' ? ' finance-app--budget' : ''}`} style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <h1 className='finance-title' style={{ margin: 0 }}>
           {activeMenu === 'new-note' && editingTransactionId !== null ? 'Update Note' : MENU_TITLES[activeMenu]}
@@ -4698,6 +4910,23 @@ function FinanceApp() {
                 }}
               >
                 {MENU_TITLES.expenses}
+              </button>
+
+              <button
+                onClick={() => {
+                  setActiveMenu('budget')
+                  setIsCommandsOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: activeMenu === 'budget' ? '#e8f0ff' : 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {MENU_TITLES.budget}
               </button>
 
               <button
@@ -4848,7 +5077,7 @@ function FinanceApp() {
 
 
       <section
-        className='finance-panel'
+        className={`finance-panel${activeMenu === 'budget' ? ' finance-panel--budget' : ''}`}
         style={{
           padding: '16px',
           border: '1px solid #ddd',
@@ -5303,6 +5532,18 @@ function FinanceApp() {
             onDateRangeChange={synchronizeDateRange}
             onBarClick={(type, category, fromDate, toDate, eventName) => {
               void openTransactionsFromExpenses(type, category, fromDate, toDate, eventName)
+            }}
+          />
+        )}
+        {activeMenu === 'budget' && (
+          <BudgetWidget
+            isRemote={isRemoteSource}
+            file={selectedDbFile}
+            generation={dbGeneration}
+            includeAssetExpenses={dashboardIncludeAssetExpenses}
+            currencies={currencies}
+            onCategoryClick={(category, fromDate, toDate) => {
+              void openTransactionsFromExpenses('all', category, fromDate, toDate, '')
             }}
           />
         )}

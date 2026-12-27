@@ -8,6 +8,7 @@ let getLatestRemoteCurrencyRows
 let clearRemoteDbCache
 let getLatestLocalCurrencyRows
 let getLocalExpenseDestinationTotals
+let getLocalBudgetDestinationTotals
 let selectLatestCurrencyRows
 let currencyDateTimestamp
 const originalFetch = globalThis.fetch
@@ -15,7 +16,7 @@ const originalFetch = globalThis.fetch
 before(async () => {
   server = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' })
   ;({ getLatestRemoteCurrencyRows, clearRemoteDbCache } = await server.ssrLoadModule('/src/api/dbApi.ts'))
-  ;({ getLatestLocalCurrencyRows, getLocalExpenseDestinationTotals } = await server.ssrLoadModule('/src/sqlite/localSqlite.ts'))
+  ;({ getLatestLocalCurrencyRows, getLocalExpenseDestinationTotals, getLocalBudgetDestinationTotals } = await server.ssrLoadModule('/src/sqlite/localSqlite.ts'))
   ;({ selectLatestCurrencyRows } = await server.ssrLoadModule('/src/sqlite/currencyRows.ts'))
   ;({ currencyDateTimestamp } = await server.ssrLoadModule('/src/sqlite/currencyDate.ts'))
 })
@@ -105,6 +106,58 @@ test('filters local expense totals to the applied date range', async () => {
 
   assert.deepEqual(await getLocalExpenseDestinationTotals(file, false, '2026-12-01', '2026-12-31', 'Home'), [
     { name: 'Rent', expenseBase: -100, expenseRef: -20, budgetBase: -150, budgetRef: -30 },
+  ])
+})
+
+test('groups local income, expense and budget totals for the selected month', async () => {
+  const SQL = await initSqlJs()
+  const db = new SQL.Database()
+  db.run('CREATE TABLE transactions (trType TEXT, trSubType TEXT, trDestination TEXT, trDate INTEGER, trValueBase_Dest REAL, trValueRef_Dest REAL, boRemindMe TEXT)')
+  const inRange = Date.UTC(2026, 11, 5)
+  const outOfRange = Date.UTC(2027, 0, 1)
+  db.run(`INSERT INTO transactions VALUES
+    ('INCOME', '', 'Salary', ${inRange}, 1000, 200, '0'),
+    ('BUDGET', 'INCOME', 'Salary', ${inRange}, 900, 180, '0'),
+    ('BUDGET', 'EXPENSE', 'Salary', ${inRange}, -10, -2, '0'),
+    ('EXPENSE', '', 'Food_Raw', ${inRange}, -120, -24, '0'),
+    ('BUDGET', 'EXPENSE', 'Food_Raw', ${inRange}, -150, -30, '0'),
+    ('BUDGET', 'INCOME', 'Food_Raw', ${inRange}, 25, 5, '0'),
+    ('INCOME', '', 'Salary', ${outOfRange}, 5000, 1000, '0')`)
+  const bytes = db.export()
+  db.close()
+  const file = new File([bytes], 'transactions.db')
+
+  assert.deepEqual(await getLocalBudgetDestinationTotals(file, false, '2026-12-01', '2026-12-31'), [
+    {
+      name: 'Food_Raw',
+      incomeBase: 0,
+      incomeRef: 0,
+      expenseBase: -120,
+      expenseRef: -24,
+      incomeBudgetBase: 25,
+      incomeBudgetRef: 5,
+      expenseBudgetBase: -150,
+      expenseBudgetRef: -30,
+      hasIncome: false,
+      hasExpense: true,
+      hasIncomeBudget: true,
+      hasExpenseBudget: true,
+    },
+    {
+      name: 'Salary',
+      incomeBase: 1000,
+      incomeRef: 200,
+      expenseBase: 0,
+      expenseRef: 0,
+      incomeBudgetBase: 900,
+      incomeBudgetRef: 180,
+      expenseBudgetBase: -10,
+      expenseBudgetRef: -2,
+      hasIncome: true,
+      hasExpense: false,
+      hasIncomeBudget: true,
+      hasExpenseBudget: true,
+    },
   ])
 })
 

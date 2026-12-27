@@ -103,6 +103,17 @@ code {
   line-height: 1.45;
 }
 
+.finance-app--budget {
+  background: #f7f8fa;
+}
+
+.finance-panel--budget {
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  min-height: 0 !important;
+}
+
 .finance-title {
   font-size: clamp(1.5rem, 4.8vw, 2.2rem);
 }
@@ -139,6 +150,99 @@ code {
   font-size: 12px;
   font-weight: 400;
   line-height: 1.2;
+}
+
+.budget-widget {
+  display: grid;
+  gap: 20px;
+}
+
+.budget-widget__loading {
+  opacity: 0.65;
+}
+
+.budget-section {
+  min-width: 0;
+  text-align: left;
+}
+
+.budget-section h2 {
+  margin-bottom: 10px;
+}
+
+.budget-table-scroll {
+  overflow-x: auto;
+}
+
+.budget-table {
+  width: 100%;
+  min-width: 540px;
+  border-collapse: collapse;
+  color: #111;
+  text-align: left;
+}
+
+.budget-table th,
+.budget-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.budget-table th:not(:first-child),
+.budget-table td:not(:first-child) {
+  text-align: right;
+}
+
+.budget-table th:first-child,
+.budget-table td:first-child {
+  text-align: left;
+}
+
+.budget-table thead th {
+  background: #f1f3f5;
+  font-weight: 600;
+}
+
+.budget-table tbody tr:nth-child(even) {
+  background: var(--card-row-bg-even);
+}
+
+.budget-table tbody tr.budget-table__row--positive {
+  background: #e6f4ea;
+}
+
+.budget-table tbody tr.budget-table__row--negative {
+  background: #fce8e6;
+}
+
+.budget-table tbody tr[tabindex='0']:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: -2px;
+}
+
+.budget-table__subtotal {
+  font-weight: 700;
+}
+
+.budget-currency-toggle {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.budget-currency-toggle button {
+  padding: 8px 12px;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  background: #fff;
+  color: #111;
+  cursor: pointer;
+}
+
+.budget-currency-toggle button[aria-pressed='true'] {
+  border-color: #2563eb;
+  background: #e8f0ff;
 }
 
 .desktop-actions-trigger {
