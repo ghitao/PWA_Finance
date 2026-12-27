@@ -17,7 +17,6 @@ import {
   getRemoteCurrencyRate,
   getMonthlyTotals,
   getYearlyTotals,
-  getStoredDbApiKey,
   getMeterReadings,
   getMeterTariffs,
   calculateMeterReadingCosts,
@@ -29,7 +28,6 @@ import {
   inspectRemoteDb,
   addMeterReading,
   reloadRemoteSettings,
-  storeDbApiKey,
   updateSettingEnabled,
   updateSettingDetails,
   addSetting,
@@ -62,7 +60,7 @@ const MENU_TITLES: Record<MenuItem, string> = {
   meters: 'Meters',
   setari: 'Settings',
   comenzi: 'Commands',
-  'fixer-log': 'Rate Log',
+  'fixer-log': 'Currency Log',
   history: 'History',
   sankey: 'Sankey',
 }
@@ -355,13 +353,18 @@ const NEW_NOTE_TYPES = [
   { value: 'INCOME', label: 'INCOME (Money earned)', phrase: 'I have earned from', settingsKey: 'incomes', background: '#9bd6a9' },
   { value: 'EXPENSE', label: 'EXPENSE (Money spent)', phrase: 'I have spent for', settingsKey: 'categories', background: '#f3a5a5' },
   { value: 'METER_INDEX', label: 'METER INDEX', phrase: 'The index for meter', settingsKey: 'meters', background: '#a3c4f2' },
-  { value: 'BUDGET', label: 'BUDGET (Plan expense)', phrase: 'I plan (budget) to spend for', settingsKey: 'categories', background: '#a3c4f2' },
+  { value: 'BUDGET_EXPENSE', label: 'BUDGET_Expense (Plan expense)', phrase: 'I plan (budget) to spend for', settingsKey: 'categories', background: '#a3c4f2' },
+  { value: 'BUDGET_INCOME', label: 'BUDGET_Income (Plan income)', phrase: 'I plan (budget) to earn from', settingsKey: 'incomes', background: '#9bd6a9' },
   { value: 'GIVEN_TO', label: 'GIVEN_TO (Internal transfer)', phrase: 'I have given to', settingsKey: 'accounts', background: '#f3a5a5' },
   { value: 'RECEIVED_FROM', label: 'RECEIVED_FROM (Internal transfer)', phrase: 'I have received from', settingsKey: 'accounts', background: '#9bd6a9' },
   { value: 'LEND', label: 'LEND (Money given)', phrase: 'I have given (Lend) to', settingsKey: 'partner_accounts', background: '#f3a5a5' },
   { value: 'LOAN', label: 'LOAN (Money received)', phrase: 'I have received (Loan) from', settingsKey: 'partner_accounts', background: '#9bd6a9' },
   { value: 'ASSET_ADJ', label: 'ASSET_ADJ (Assets value adjustment)', phrase: 'I adjust the value of', settingsKey: 'fix', background: '#a3c4f2' },
 ] as const
+
+function isBudgetNoteType(value: string): boolean {
+  return value === 'BUDGET_EXPENSE' || value === 'BUDGET_INCOME'
+}
 
 function getLocalDateInputValueFromDate(date: Date): string {
   const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
@@ -528,7 +531,6 @@ function FixerLogView() {
   const formatter = new Intl.DateTimeFormat('ro-RO', { dateStyle: 'short', timeStyle: 'medium' })
   return (
     <div className='fixer-log'>
-      <p className='fixer-log__note'>Last 10 requests, saved on this browser when storage is available.</p>
       {entries.length === 0 ? (
         <p>No exchange-rate requests recorded.</p>
       ) : (
@@ -677,6 +679,7 @@ function BudgetSection({
   currency,
   actualKey,
   onCategoryClick,
+  onCreateBudget,
 }: {
   title: string
   actualLabel: 'Income' | 'Expense'
@@ -684,6 +687,7 @@ function BudgetSection({
   currency: 'base' | 'reference'
   actualKey: 'income' | 'expense'
   onCategoryClick: (category: string) => void
+  onCreateBudget: (type: 'BUDGET_INCOME' | 'BUDGET_EXPENSE') => void
 }) {
   const budgetKey = actualKey === 'income' ? 'incomeBudget' : 'expenseBudget'
   const amountFor = (base: number, ref: number) => {
@@ -699,7 +703,16 @@ function BudgetSection({
 
   return (
     <section className='budget-section'>
-      <h2>{title}</h2>
+      <div className='budget-section__heading'>
+        <h2>{title}</h2>
+        <button
+          type='button'
+          className='budget-section__create'
+          onClick={() => onCreateBudget(actualKey === 'income' ? 'BUDGET_INCOME' : 'BUDGET_EXPENSE')}
+        >
+          Budget {actualKey === 'income' ? 'Income' : 'Expense'}
+        </button>
+      </div>
       <div className='budget-table-scroll'>
         <table className='budget-table'>
           <thead>
@@ -757,6 +770,7 @@ function BudgetWidget({
   includeAssetExpenses,
   currencies,
   onCategoryClick,
+  onCreateBudget,
 }: {
   isRemote: boolean
   file: File | null
@@ -764,6 +778,7 @@ function BudgetWidget({
   includeAssetExpenses: boolean
   currencies: CurrencyLabels
   onCategoryClick: (category: string, fromDate: string, toDate: string) => void
+  onCreateBudget: (type: 'BUDGET_INCOME' | 'BUDGET_EXPENSE') => void
 }) {
   const [cursor, setCursor] = useState(() => {
     const now = new Date()
@@ -856,6 +871,7 @@ function BudgetWidget({
               currency={currency}
               actualKey='income'
               onCategoryClick={(category) => onCategoryClick(category, fromDate, toDate)}
+              onCreateBudget={onCreateBudget}
             />
           </div>
           <div className={`monthly-widget${isLoading ? ' budget-widget__loading' : ''}`}>
@@ -866,6 +882,7 @@ function BudgetWidget({
               currency={currency}
               actualKey='expense'
               onCategoryClick={(category) => onCategoryClick(category, fromDate, toDate)}
+              onCreateBudget={onCreateBudget}
             />
           </div>
         </>
@@ -1246,27 +1263,25 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
 
   return (
     <div className='monthly-widget' style={{ display: 'grid', gap: '12px' }}>
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: '8px' }}>
-        <label style={{ display: 'grid', gap: '4px' }}>
-          <span>From</span>
-          <input type='date' aria-label='From date' value={fromDateInput} onChange={(event) => {
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' }}>
+        <input type='date' aria-label='From date' value={fromDateInput} onChange={(event) => {
             setFromDateInput(event.target.value)
             setPeriodMode(null)
             setDateFilterError('')
             const [year, month] = event.target.value.split('-').map(Number)
             if (year && month) setPeriodCursor({ year, month: month - 1 })
-          }} />
-        </label>
-        <label style={{ display: 'grid', gap: '4px' }}>
-          <span>To</span>
-          <input type='date' aria-label='To date' value={toDateInput} onChange={(event) => {
+          }} style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }} />
+        <label htmlFor='sankey-to-date-filter'>to</label>
+        <input id='sankey-to-date-filter' type='date' aria-label='To date' value={toDateInput} onChange={(event) => {
             setToDateInput(event.target.value)
             setPeriodMode(null)
             setDateFilterError('')
-          }} />
-        </label>
+          }} style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }} />
         <button type='button' onClick={applyDateRange} disabled={isLoading} style={{ padding: '8px 12px' }}>Apply</button>
         <button type='button' onClick={resetDateRange} disabled={isLoading || (!fromDateInput && !toDateInput && !appliedFromDate && !appliedToDate)} style={{ padding: '8px 12px' }}>Reset</button>
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <button type='button' onClick={() => shiftPeriod(-1)} disabled={!periodMode || isLoading} style={{ padding: '8px 12px' }}>Prev</button>
         {(['year', 'month'] as const).map((mode) => (
           <button
             key={mode}
@@ -1284,7 +1299,6 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
             {mode === 'year' ? 'Year' : 'Month'}
           </button>
         ))}
-        <button type='button' onClick={() => shiftPeriod(-1)} disabled={!periodMode || isLoading} style={{ padding: '8px 12px' }}>Prev</button>
         <button type='button' onClick={() => shiftPeriod(1)} disabled={!periodMode || isLoading} style={{ padding: '8px 12px' }}>Next</button>
       </div>
 
@@ -1552,6 +1566,7 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
   const [eventFilter, setEventFilter] = useState('')
   const [pieCurrency, setPieCurrency] = useState<'base' | 'reference'>('reference')
   const [viewMode, setViewMode] = useState<'bars' | 'pie'>('bars')
+  const [isFiltersCollapsed, setIsFiltersCollapsed] = useState(true)
   const [selectedPieDestination, setSelectedPieDestination] = useState('')
   const initialPeriodMode = getPeriodModeForDateRange(fromDate, toDate)
   const [periodMode, setPeriodMode] = useState<'month' | 'year' | null>(
@@ -1715,9 +1730,23 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
   const selectedPieItem = sortedTotals.find((item) => item.name === selectedPieDestination)
 
   return (
-    <div className='monthly-widget'>
-      {!isRemote && !file && <p className='monthly-widget__note'>Conecteaza-te la o baza (Comenzi) ca sa vezi cheltuielile.</p>}
-      {error && <p className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
+    <div style={{ display: 'grid', gap: '12px' }}>
+      <section className='monthly-widget'>
+        <button
+          type='button'
+          className='finance-collapsible-heading'
+          aria-expanded={!isFiltersCollapsed}
+          aria-controls='expenses-filters-content'
+          onClick={() => setIsFiltersCollapsed((collapsed) => !collapsed)}
+        >
+          <strong className='finance-collapsible-heading__title'>Filters</strong>
+          <span aria-hidden='true'>{isFiltersCollapsed ? '+' : '−'}</span>
+        </button>
+        <div
+          id='expenses-filters-content'
+          className='finance-collapsible-content expenses-filters-content'
+          hidden={isFiltersCollapsed}
+        >
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
         <label htmlFor='expenses-currency-filter'>Currency:</label>
         <select
@@ -1743,10 +1772,10 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
         </select>
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-        <label htmlFor='expenses-from-date-filter'>From:</label>
         <input
           id='expenses-from-date-filter'
           type='date'
+          aria-label='From date'
           value={fromDateInput}
           onBlur={commitPendingPeriodDate}
           onChange={(event) => {
@@ -1770,7 +1799,7 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
           disabled={isLoading}
           style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }}
         />
-        <label htmlFor='expenses-to-date-filter'>To:</label>
+        <label htmlFor='expenses-to-date-filter'>to</label>
         <input
           id='expenses-to-date-filter'
           type='date'
@@ -1797,6 +1826,9 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
         </button>
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <button type='button' onClick={() => shiftPeriod(-1)} disabled={isLoading || !periodMode} style={{ padding: '8px 12px' }}>
+          Prev
+        </button>
         <button
           type='button'
           aria-pressed={periodMode === 'year'}
@@ -1827,14 +1859,16 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
         >
           Month
         </button>
-        <button type='button' onClick={() => shiftPeriod(-1)} disabled={isLoading || !periodMode} style={{ padding: '8px 12px' }}>
-          Prev
-        </button>
         <button type='button' onClick={() => shiftPeriod(1)} disabled={isLoading || !periodMode} style={{ padding: '8px 12px' }}>
           Next
         </button>
       </div>
       {dateFilterError && <p className='monthly-widget__note monthly-widget__note--error' role='alert'>{dateFilterError}</p>}
+        </div>
+      </section>
+      <section className='monthly-widget'>
+      {!isRemote && !file && <p className='monthly-widget__note'>Conecteaza-te la o baza (Comenzi) ca sa vezi cheltuielile.</p>}
+      {error && <p className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
       {(isRemote || file) && (
         <>
           <div className='expenses-view-toggle' role='group' aria-label='Expenses chart view'>
@@ -1976,6 +2010,7 @@ function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, even
           )}
         </>
       )}
+      </section>
     </div>
   )
 }
@@ -2019,6 +2054,7 @@ function MetersWidget({ isRemote, meters, fromDate, toDate, onDateRangeChange }:
   const [appliedFromDate, setAppliedFromDate] = useState(fromDate)
   const [appliedToDate, setAppliedToDate] = useState(toDate)
   const [dateFilterError, setDateFilterError] = useState('')
+  const [isMetersFiltersCollapsed, setIsMetersFiltersCollapsed] = useState(true)
   const initialPeriodMode = getPeriodModeForDateRange(fromDate, toDate)
   const [periodMode, setPeriodMode] = useState<'year' | 'month' | null>(
     initialPeriodMode === 'year' || initialPeriodMode === 'month' ? initialPeriodMode : null,
@@ -2234,7 +2270,23 @@ function MetersWidget({ isRemote, meters, fromDate, toDate, onDateRangeChange }:
   }
 
   return (
-    <div className='monthly-widget' style={{ display: 'grid', gap: '12px' }}>
+    <div style={{ display: 'grid', gap: '12px' }}>
+      <section className='monthly-widget'>
+        <button
+          type='button'
+          className='finance-collapsible-heading'
+          aria-expanded={!isMetersFiltersCollapsed}
+          aria-controls='meters-filters-content'
+          onClick={() => setIsMetersFiltersCollapsed((collapsed) => !collapsed)}
+        >
+          <strong className='finance-collapsible-heading__title'>Filters</strong>
+          <span aria-hidden='true'>{isMetersFiltersCollapsed ? '+' : '−'}</span>
+        </button>
+        <div
+          id='meters-filters-content'
+          className='finance-collapsible-content'
+          hidden={isMetersFiltersCollapsed}
+        >
       <label style={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', alignItems: 'center', gap: '10px', maxWidth: '480px' }}>
         <span>Meter:</span>
         <select
@@ -2253,28 +2305,26 @@ function MetersWidget({ isRemote, meters, fromDate, toDate, onDateRangeChange }:
           ))}
         </select>
       </label>
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: '8px' }}>
-        <label style={{ display: 'grid', gap: '4px' }}>
-          <span>From</span>
-          <input type='date' aria-label='From date' value={fromDateInput} onChange={(event) => {
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' }}>
+        <input type='date' aria-label='From date' value={fromDateInput} onChange={(event) => {
             const value = event.target.value
             setFromDateInput(value)
             setPeriodMode(null)
             setDateFilterError('')
             const [year, month] = value.split('-').map(Number)
             if (year && month) setPeriodCursor({ year, month: month - 1 })
-          }} />
-        </label>
-        <label style={{ display: 'grid', gap: '4px' }}>
-          <span>To</span>
-          <input type='date' aria-label='To date' value={toDateInput} onChange={(event) => {
+          }} style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }} />
+        <label htmlFor='meters-to-date-filter'>To:</label>
+        <input id='meters-to-date-filter' type='date' aria-label='To date' value={toDateInput} onChange={(event) => {
             setToDateInput(event.target.value)
             setPeriodMode(null)
             setDateFilterError('')
-          }} />
-        </label>
+          }} style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }} />
         <button type='button' onClick={applyDateRange} style={{ padding: '8px 12px' }}>Apply</button>
         <button type='button' onClick={resetDateRange} style={{ padding: '8px 12px' }}>Reset</button>
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <button type='button' onClick={() => shiftPeriod(-1)} disabled={!periodMode} style={{ padding: '8px 12px' }}>Prev</button>
         {(['year', 'month'] as const).map((mode) => (
           <button
             key={mode}
@@ -2291,10 +2341,12 @@ function MetersWidget({ isRemote, meters, fromDate, toDate, onDateRangeChange }:
             {mode === 'year' ? 'Year' : 'Month'}
           </button>
         ))}
-        <button type='button' onClick={() => shiftPeriod(-1)} disabled={!periodMode} style={{ padding: '8px 12px' }}>Prev</button>
         <button type='button' onClick={() => shiftPeriod(1)} disabled={!periodMode} style={{ padding: '8px 12px' }}>Next</button>
       </div>
       {dateFilterError && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{dateFilterError}</p>}
+        </div>
+      </section>
+      <section className='monthly-widget'>
       {actionError && !readingDraft && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{actionError}</p>}
       {actionMessage && <p role='status' className='monthly-widget__note'>{actionMessage}</p>}
       {error ? (
@@ -2472,6 +2524,7 @@ function MetersWidget({ isRemote, meters, fromDate, toDate, onDateRangeChange }:
           </form>
         </div>
       )}
+      </section>
     </div>
   )
 }
@@ -2908,9 +2961,7 @@ function FinanceApp() {
   const settingsSavingRef = useRef(false)
   const dbGenerationRef = useRef(0)
   const [dbGeneration, setDbGeneration] = useState(0)
-  const [apiKeyInput, setApiKeyInput] = useState(() => getStoredDbApiKey())
-  const [isApiKeyVisible, setIsApiKeyVisible] = useState(false)
-  const [apiKeyMessage, setApiKeyMessage] = useState('')
+  const [isTransactionsFiltersCollapsed, setIsTransactionsFiltersCollapsed] = useState(true)
   const [transactionsPageSizeInput, setTransactionsPageSizeInput] = useState(String(DEFAULT_TRANSACTIONS_PAGE_SIZE))
   const [transactionsPageSize, setTransactionsPageSize] = useState(DEFAULT_TRANSACTIONS_PAGE_SIZE)
   const [descriptionFilterInput, setDescriptionFilterInput] = useState('')
@@ -3102,15 +3153,16 @@ function FinanceApp() {
 
   const effectiveNoteCurrency = newNoteCurrency || (!usesSettingCurrency ? referenceCurrency : '')
   const todayDate = getLocalDateInputValue()
-  const conversionDate = newNoteType === 'BUDGET' && newNoteDate > todayDate ? todayDate : newNoteDate
+  const isBudget = isBudgetNoteType(newNoteType)
+  const conversionDate = isBudget && newNoteDate > todayDate ? todayDate : newNoteDate
   const transactionCurrencies = [...new Set([
     effectiveNoteCurrency,
-    ...(['BUDGET', 'ASSET_ADJ', 'METER_INDEX'].includes(newNoteType) ? [] : [newNoteAccountCurrency]),
+    ...(isBudget || ['ASSET_ADJ', 'METER_INDEX'].includes(newNoteType) ? [] : [newNoteAccountCurrency]),
     currencyLabel(settingsMenuValues.basecurrency, ''),
     currencyLabel(settingsMenuValues.referencecurrency, ''),
   ].filter(Boolean))].join(',')
   const ratesReady = !isMeterIndex && Boolean(conversionDate && effectiveNoteCurrency && currencyLabel(settingsMenuValues.basecurrency, '') &&
-    currencyLabel(settingsMenuValues.referencecurrency, '') && (newNoteType === 'BUDGET' || newNoteAccountCurrency))
+    currencyLabel(settingsMenuValues.referencecurrency, '') && (isBudget || newNoteAccountCurrency))
   useEffect(() => {
     let cancelled = false
     const generation = dbGenerationRef.current
@@ -3133,7 +3185,7 @@ function FinanceApp() {
       if (!isCurrent()) return
       setConversionError('')
       setConversionLoading(false)
-      if (activeMenu !== 'new-note' || !newNoteType || ['BUDGET', 'ASSET_ADJ', 'METER_INDEX'].includes(newNoteType)) return
+      if (activeMenu !== 'new-note' || !newNoteType || isBudgetNoteType(newNoteType) || ['ASSET_ADJ', 'METER_INDEX'].includes(newNoteType)) return
       if (editVersion !== accountValueEditRef.current) return
       if (!ratesReady) {
         setNewNoteAccountValue(newNoteValue === '0' ? '0' : '')
@@ -3185,7 +3237,11 @@ function FinanceApp() {
     }
     const abs = (name: string) => String(Math.abs(Number(get(name).replace(',', '.'))) || 0)
     const id = Number(get('id'))
-    const type = NEW_NOTE_TYPES.find((item) => item.value === get('trType'))
+    const storedType = get('trType')
+    const storedSubType = get('trSubType').trim().toUpperCase()
+    const type = storedType.trim().toUpperCase() === 'BUDGET'
+      ? NEW_NOTE_TYPES.find((item) => item.value === `BUDGET_${storedSubType || 'EXPENSE'}`)
+      : NEW_NOTE_TYPES.find((item) => item.value === storedType)
     setTransactionActionError('')
     if (mode === 'edit' && (!Number.isSafeInteger(id) || id <= 0)) return setTransactionActionError('Tranzactia nu are un ID valid.')
     if (!type) return setTransactionActionError(`Tipul "${get('trType')}" nu este suportat.`)
@@ -3193,7 +3249,7 @@ function FinanceApp() {
     if (mode === 'edit' && type.value === 'METER_INDEX') return setTransactionActionError('Citirile vechi din transactions nu pot fi editate ca meter readings.')
     const parsedDate = parseDateValue(get('trDate'))
     const date = parsedDate ? new Date(parsedDate.getTime() - parsedDate.getTimezoneOffset() * 60_000).toISOString().slice(0, 10) : getLocalDateInputValue()
-    const isBudget = type.value === 'BUDGET'
+    const isBudget = isBudgetNoteType(type.value)
     skipAutoConvertRef.current = true
     accountValueEditRef.current = 0
     setConversionError('')
@@ -3258,7 +3314,7 @@ function FinanceApp() {
     if (noteType.value === 'ASSET_ADJ') return fail('ASSET_ADJ nu este inca suportat la Create.')
     if (!newNoteSetting) return fail('Alege valoarea din prima lista.')
     if (!newNoteDate) return fail('Alege data.')
-    const isBudget = noteType.value === 'BUDGET'
+    const isBudget = isBudgetNoteType(noteType.value)
     const isMeter = noteType.value === 'METER_INDEX'
     const value1 = parseAmount(newNoteValue)
     if (value1 === null || (isMeter ? value1 < 0 : value1 === 0)) {
@@ -3310,11 +3366,11 @@ function FinanceApp() {
         Promise.all([convert(Math.abs(value2!), currency2, baseCode), convert(Math.abs(value2!), currency2, refCode)]),
       ])
       // Expense-like types: destination positive, source negative. Income-like: the opposite.
-      const destSign = ['INCOME', 'RECEIVED_FROM', 'LOAN'].includes(noteType.value) ? -1 : 1
+      const destSign = ['INCOME', 'RECEIVED_FROM', 'LOAN', 'BUDGET_INCOME'].includes(noteType.value) ? -1 : 1
       const srcSign = -destSign
       const fields: Record<string, string> = {
         trDate: String(dateMs),
-        trType: noteType.value,
+        trType: isBudget ? 'BUDGET' : noteType.value,
         trDescription: newNoteDescription,
         trEvent: newNoteEvent || 'No event',
         trOwner: 'own',
@@ -3331,7 +3387,10 @@ function FinanceApp() {
         trValueRef: num(isBudget ? dest[1] : source[1], srcSign),
         trCurrency: currency2,
       }
-      if (isBudget) fields.boBudgetFlag = '1'
+      if (isBudget) {
+        fields.trSubType = noteType.value === 'BUDGET_INCOME' ? 'INCOME' : 'EXPENSE'
+        fields.boBudgetFlag = '1'
+      }
       // Refresh even after an uncertain API response: the write may have succeeded remotely.
       const refreshId = ++transactionsRefreshId.current
       setTransactionsRefresh((previous) => ({ id: refreshId, firstPage: editingTransactionId === null || !!previous?.firstPage }))
@@ -4526,20 +4585,6 @@ function FinanceApp() {
     setSettingsSearchInput('')
   }
 
-  const saveApiKey = () => {
-    try {
-      storeDbApiKey(apiKeyInput.trim())
-      setApiKeyInput(apiKeyInput.trim())
-      setApiKeyMessage('Cheia a fost salvata pe acest dispozitiv.')
-      setDbError('')
-      if (isRemoteSource || !selectedDbFile) {
-        void connectToDbApi()
-      }
-    } catch {
-      setApiKeyMessage('Nu am putut salva cheia in stocarea locala a browserului.')
-    }
-  }
-
   const openSettingsEdit = (entry: SettingsMenuEntry, currentType: SettingsSubmenuKey, mode: 'edit' | 'copy' = 'edit') => {
     setSettingsEditError('')
     const matches = Object.values(settingsMenuValues).flat().filter((item) => item.id === entry.id)
@@ -4781,8 +4826,11 @@ function FinanceApp() {
   }
 
   return (
-    <div className={`finance-app${activeMenu === 'tranzactii' ? ' finance-app--transactions' : ''}${activeMenu === 'budget' ? ' finance-app--budget' : ''}`} style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+    <div className={`finance-app${activeMenu === 'tranzactii' ? ' finance-app--transactions' : ''}`} style={{ padding: '20px', fontFamily: 'Arial, sans-serif' }}>
+      <div
+        className='finance-app__header--sticky'
+        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+      >
         <h1 className='finance-title' style={{ margin: 0 }}>
           {activeMenu === 'new-note' && editingTransactionId !== null ? 'Update Note' : MENU_TITLES[activeMenu]}
         </h1>
@@ -4997,23 +5045,6 @@ function FinanceApp() {
                 {MENU_TITLES['fixer-log']}
               </button>
 
-              <button
-                onClick={() => {
-                  setActiveMenu('comenzi')
-                  setIsCommandsOpen(false)
-                }}
-                style={{
-                  textAlign: 'left',
-                  padding: '8px 10px',
-                  border: 'none',
-                  borderRadius: '6px',
-                  background: activeMenu === 'comenzi' ? '#e8f0ff' : 'transparent',
-                  cursor: 'pointer',
-                }}
-              >
-                {MENU_TITLES.comenzi}
-              </button>
-
               {authSession?.user && (
                 <>
                   <div style={{ borderTop: '1px solid #eee', margin: '4px 0' }} />
@@ -5077,17 +5108,10 @@ function FinanceApp() {
 
 
       <section
-        className={`finance-panel${activeMenu === 'budget' ? ' finance-panel--budget' : ''}`}
-        style={{
-          padding: '16px',
-          border: '1px solid #ddd',
-          borderRadius: '8px',
-          minHeight: '120px',
-        }}
+        className='finance-panel'
       >
         {activeMenu === 'history' && (
           <div style={{ display: 'grid', gap: '12px' }}>
-            <p style={{ margin: 0, color: '#444' }}>Select what to show, the data to plot and the period type:</p>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px', maxWidth: '800px' }}>
               <label style={{ display: 'grid', gap: '6px' }}>
                 <span style={{ fontSize: '13px', color: '#555' }}>Show:</span>
@@ -5140,25 +5164,20 @@ function FinanceApp() {
                 </select>
               </label>
             </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: '8px' }}>
-              <label style={{ display: 'grid', gap: '4px' }}>
-                <span>From</span>
-                <input type='date' aria-label='From date' value={historyFromInput} onChange={(event) => {
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' }}>
+              <input type='date' aria-label='From date' value={historyFromInput} onChange={(event) => {
                   setHistoryFromInput(event.target.value)
                   setHistoryYearMode(false)
                   setHistoryDateError('')
                   const year = Number(event.target.value.split('-')[0])
                   if (year) setHistoryYear(year)
-                }} />
-              </label>
-              <label style={{ display: 'grid', gap: '4px' }}>
-                <span>To</span>
-                <input type='date' aria-label='To date' value={historyToInput} onChange={(event) => {
+                }} style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }} />
+              <label htmlFor='history-to-date-filter'>To:</label>
+              <input id='history-to-date-filter' type='date' aria-label='To date' value={historyToInput} onChange={(event) => {
                   setHistoryToInput(event.target.value)
                   setHistoryYearMode(false)
                   setHistoryDateError('')
-                }} />
-              </label>
+                }} style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }} />
               <button type='button' onClick={applyHistoryDateRange} disabled={historyLoading} style={{ padding: '8px 12px' }}>Apply</button>
               <button
                 type='button'
@@ -5167,6 +5186,16 @@ function FinanceApp() {
                 style={{ padding: '8px 12px' }}
               >
                 Reset
+              </button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type='button'
+                onClick={() => shiftHistoryYear(-1)}
+                disabled={!historyYearMode || historyLoading}
+                style={{ padding: '8px 12px' }}
+              >
+                Prev
               </button>
               <button
                 type='button'
@@ -5177,7 +5206,6 @@ function FinanceApp() {
               >
                 Year
               </button>
-              <button type='button' onClick={() => shiftHistoryYear(-1)} disabled={!historyYearMode || historyLoading} style={{ padding: '8px 12px' }}>Prev</button>
               <button type='button' onClick={() => shiftHistoryYear(1)} disabled={!historyYearMode || historyLoading} style={{ padding: '8px 12px' }}>Next</button>
             </div>
             {historyDateError && <p role='alert' style={{ margin: 0, color: '#b42318' }}>{historyDateError}</p>}
@@ -5335,7 +5363,7 @@ function FinanceApp() {
                     generationRef={dbGenerationRef}
                   />
                 )}
-                {selectedNewNoteType.value !== 'BUDGET' && selectedNewNoteType.value !== 'ASSET_ADJ' && selectedNewNoteType.value !== 'METER_INDEX' && (
+                {!isBudgetNoteType(selectedNewNoteType.value) && selectedNewNoteType.value !== 'ASSET_ADJ' && selectedNewNoteType.value !== 'METER_INDEX' && (
                   <>
                     <div
                       style={{
@@ -5545,6 +5573,13 @@ function FinanceApp() {
             onCategoryClick={(category, fromDate, toDate) => {
               void openTransactionsFromExpenses('all', category, fromDate, toDate, '')
             }}
+            onCreateBudget={(type) => {
+              resetNoteForm()
+              setNewNoteType(type)
+              setNewNoteDate(getLocalDateInputValue())
+              setActiveMenu('new-note')
+              setIsCommandsOpen(false)
+            }}
           />
         )}
         {activeMenu === 'meters' && (
@@ -5658,6 +5693,22 @@ function FinanceApp() {
         )}
         {activeMenu === 'tranzactii' && (
           <div style={{ display: 'grid', gap: '12px' }}>
+            <section className='transactions-card'>
+              <button
+                type='button'
+                className='finance-collapsible-heading'
+                aria-expanded={!isTransactionsFiltersCollapsed}
+                aria-controls='transactions-filters-content'
+                onClick={() => setIsTransactionsFiltersCollapsed((collapsed) => !collapsed)}
+              >
+                <strong className='finance-collapsible-heading__title'>Filters</strong>
+                <span aria-hidden='true'>{isTransactionsFiltersCollapsed ? '+' : '−'}</span>
+              </button>
+              <div
+                id='transactions-filters-content'
+                className='finance-collapsible-content'
+                hidden={isTransactionsFiltersCollapsed}
+              >
             {dbError && (
               <p role='alert' style={{ margin: 0, color: '#b42318' }}>
                 {dbError}{' '}
@@ -5904,10 +5955,10 @@ function FinanceApp() {
 
             {dbFileName && hasTransactionsTable && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                <label htmlFor='from-date-filter'>From:</label>
                 <input
                   id='from-date-filter'
                   type='date'
+                  aria-label='From date'
                   value={fromDateInput}
                   onChange={(event) => handleTransactionsFromDateChange(event.target.value)}
                   onBlur={commitPendingTransactionsPeriodDate}
@@ -5919,7 +5970,7 @@ function FinanceApp() {
                   }}
                 />
 
-                <label htmlFor='to-date-filter'>To:</label>
+                <label htmlFor='to-date-filter'>to</label>
                 <input
                   id='to-date-filter'
                   type='date'
@@ -5981,6 +6032,14 @@ function FinanceApp() {
 
             {dbFileName && hasTransactionsTable && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type='button'
+                  onClick={() => shiftTransactionsPeriod(-1)}
+                  disabled={isTransactionsLoading || !transactionsPeriodMode}
+                  style={{ padding: '8px 12px' }}
+                >
+                  Prev
+                </button>
                 {(['year', 'month', 'day'] as const).map((mode) => (
                   <button
                     key={mode}
@@ -5999,14 +6058,6 @@ function FinanceApp() {
                     {mode[0].toUpperCase() + mode.slice(1)}
                   </button>
                 ))}
-                <button
-                  type='button'
-                  onClick={() => shiftTransactionsPeriod(-1)}
-                  disabled={isTransactionsLoading || !transactionsPeriodMode}
-                  style={{ padding: '8px 12px' }}
-                >
-                  Prev
-                </button>
                 <button
                   type='button'
                   onClick={() => shiftTransactionsPeriod(1)}
@@ -6056,7 +6107,14 @@ function FinanceApp() {
                 >
                   Aplica
                 </button>
-
+              </div>
+            )}
+              </div>
+            </section>
+            <section className='transactions-card'>
+              <h2>Transactions</h2>
+            {dbFileName && hasTransactionsTable && (
+              <div className='transactions-pagination'>
                 <button
                   onClick={() => handleTransactionsPageChange(Math.max(0, transactionsOffset - transactionsPageSize))}
                   disabled={!canGoPrev || isTransactionsLoading}
@@ -6071,6 +6129,16 @@ function FinanceApp() {
                   Prev
                 </button>
 
+                <span style={{ color: '#666' }}>
+                  {isTransactionsLoading
+                    ? 'Incarcare tranzactii...'
+                    : isServerPaged && !remotePageMeta?.totalIsExact
+                      ? transactionsRows.length === 0
+                        ? 'Nu mai sunt tranzactii.'
+                        : `${transactionsStart}-${transactionsEnd}${transactionsHasMore ? ' (mai sunt)' : ' (final)'}`
+                      : `${transactionsStart}-${transactionsEnd} din ${transactionsTotalRows}`}
+                </span>
+
                 <button
                   onClick={() => handleTransactionsPageChange(transactionsOffset + transactionsPageSize)}
                   disabled={!canGoNext || isTransactionsLoading}
@@ -6084,16 +6152,6 @@ function FinanceApp() {
                 >
                   Next
                 </button>
-
-                <span style={{ color: '#666' }}>
-                  {isTransactionsLoading
-                    ? 'Incarcare tranzactii...'
-                    : isServerPaged && !remotePageMeta?.totalIsExact
-                      ? transactionsRows.length === 0
-                        ? 'Nu mai sunt tranzactii.'
-                        : `Afisare ${transactionsStart}-${transactionsEnd}${transactionsHasMore ? ' (mai sunt)' : ' (final)'}`
-                      : `Afisare ${transactionsStart}-${transactionsEnd} din ${transactionsTotalRows}`}
-                </span>
               </div>
             )}
 
@@ -6126,17 +6184,7 @@ function FinanceApp() {
                   {transactionDisplayRows.map((row, rowIndex) => (
                     <article key={`txn-mobile-${rowIndex}`} className='finance-mobile-card'>
                       <div className='finance-mobile-card-grid'>
-                        <div className={`finance-mobile-type-badge ${getTypeBadgeClass(row.typeInitials)}`.trim()}>
-                          <span className='finance-mobile-type'>{row.typeInitials}</span>
-                        </div>
-                        <div className='finance-mobile-account'>{row.account || '-'}</div>
-                        <div className='finance-mobile-value'>
-                          <div>{row.value || '-'}</div>
-                          {row.secondaryValue && <div className='finance-secondary-value'>{row.secondaryValue}</div>}
-                        </div>
-                        <div className='finance-mobile-description'>{row.description || '-'}</div>
-                        <div className='finance-mobile-date'>{row.date || '-'}</div>
-                        {isRemoteSource && (
+                        {isRemoteSource ? (
                           <details
                             className='finance-mobile-actions transaction-mobile-actions'
                             name='transaction-actions'
@@ -6147,7 +6195,9 @@ function FinanceApp() {
                               }
                             }}
                           >
-                            <summary aria-label='Actiuni tranzactie'>⋮</summary>
+                            <summary className={`finance-mobile-type-badge ${getTypeBadgeClass(row.typeInitials)}`.trim()} aria-label='Actiuni tranzactie'>
+                              <span className='finance-mobile-type'>{row.typeInitials}</span>
+                            </summary>
                             <div className='finance-mobile-actions__menu'>
                               <button type='button' onClick={(event) => {
                                 event.currentTarget.closest('details')?.removeAttribute('open')
@@ -6163,7 +6213,20 @@ function FinanceApp() {
                               }}>Delete</button>
                             </div>
                           </details>
+                        ) : (
+                          <div className={`finance-mobile-type-badge ${getTypeBadgeClass(row.typeInitials)}`.trim()}>
+                            <span className='finance-mobile-type'>{row.typeInitials}</span>
+                          </div>
                         )}
+                        <div className='finance-mobile-destination'>
+                          {row.for || (row.type.toUpperCase() === 'BUDGET' ? row.account : '') || '-'}
+                        </div>
+                        <div className='finance-mobile-value'>
+                          <div>{row.value || '-'}</div>
+                        </div>
+                        <div className='finance-mobile-date'>{row.date || '-'}</div>
+                        <div className='finance-mobile-secondary-values'>{row.secondaryValue || '-'}</div>
+                        <div className='finance-mobile-description'>{row.description || '-'}</div>
                       </div>
                     </article>
                   ))}
@@ -6261,43 +6324,14 @@ function FinanceApp() {
                 </div>
               </>
             )}
+            </section>
           </div>
         )}
         {activeMenu === 'setari' && (
           <div style={{ display: 'grid', gap: '12px' }}>
-            <p style={{ margin: 0 }}>Setari disponibile din tabela settings (filtrate pe type).</p>
             {!isRemoteSource && selectedDbFile && <p style={{ margin: 0 }}>Pentru baza locala, switch-urile modifica doar afisarea, nu si fisierul.</p>}
             {settingsSaveError && <p role='alert' style={{ margin: 0, color: '#b00020' }}>{settingsSaveError}</p>}
             {isSettingsSaving && <p role='status' style={{ margin: 0 }}>Se salveaza...</p>}
-
-            <section className='api-key-settings' aria-labelledby='api-key-heading'>
-              <h2 id='api-key-heading' style={{ margin: '0 0 8px', fontSize: '1.05rem' }}>Cheie API</h2>
-              <div className='api-key-controls'>
-                <input
-                  type={isApiKeyVisible ? 'text' : 'password'}
-                  value={apiKeyInput}
-                  onChange={(event) => {
-                    setApiKeyInput(event.target.value)
-                    setApiKeyMessage('')
-                  }}
-                  autoComplete='off'
-                  spellCheck={false}
-                  aria-label='Cheie API db-api'
-                  placeholder='Introdu cheia x-cortex-key'
-                />
-                <button type='button' onClick={() => setIsApiKeyVisible((visible) => !visible)}>
-                  {isApiKeyVisible ? 'Ascunde' : 'Afiseaza'}
-                </button>
-                <button type='button' onClick={saveApiKey} disabled={!apiKeyInput.trim()}>
-                  Salveaza cheia
-                </button>
-              </div>
-              <p className='api-key-help'>
-                Cheia se stocheaza doar in acest browser/dispozitiv. Nu se sincronizeaza automat cu alte dispozitive.
-                Fiind folosita de o aplicatie web, poate fi vazuta de cineva care are acces la acest dispozitiv.
-              </p>
-              {apiKeyMessage && <p className='api-key-message' role='status'>{apiKeyMessage}</p>}
-            </section>
 
             <div className='settings-search-controls' style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
               <label htmlFor='settings-search'>Search settings:</label>

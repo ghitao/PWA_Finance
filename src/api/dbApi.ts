@@ -214,7 +214,7 @@ async function fetchItemsPage(request: GetItemsRequest, apiUrl: string): Promise
 
   if (response.status === 401 || response.status === 403) {
     throw new Error(
-      `API db-api a refuzat accesul (HTTP ${response.status}). Verifica cheia x-cortex-key din Setari.`,
+      `API db-api a refuzat accesul (HTTP ${response.status}). Verifica configurarea accesului la API.`,
     )
   }
 
