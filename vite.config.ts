@@ -10,7 +10,7 @@ const gitCommit = process.env.VITE_GIT_COMMIT?.trim() ||
 const gitDirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { encoding: 'utf8' }).trim().length > 0
 
 export default defineConfig({
-  base: '/PWA_Finance/',
+  base: '/',
   define: {
     __APP_VERSION__: JSON.stringify(packageJson.version),
     __BUILD_DATE__: JSON.stringify(new Date().toISOString()),
