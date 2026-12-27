@@ -80,6 +80,7 @@ const VALUE_SUM_FORMATTER = new Intl.NumberFormat('ro-RO', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 })
+const SANKEY_AMOUNT_FORMATTER = new Intl.NumberFormat('ro-RO', { maximumFractionDigits: 0 })
 const METER_INDEX_FORMATTER = new Intl.NumberFormat('ro-RO', { maximumFractionDigits: 6 })
 const BUILD_DATE_FORMATTER = new Intl.DateTimeFormat('ro-RO', { dateStyle: 'medium', timeStyle: 'short' })
 const APP_BUILD_DATE = new Date(__BUILD_DATE__)
@@ -1104,8 +1105,9 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
   )
 }
 
-function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChange }: {
+function SankeyWidget({ isRemote, includeAssetExpenses, currencies, fromDate, toDate, onDateRangeChange }: {
   isRemote: boolean
+  includeAssetExpenses: boolean
   currencies: CurrencyLabels
   fromDate: string
   toDate: string
@@ -1118,6 +1120,9 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
   const [appliedFromDate, setAppliedFromDate] = useState(fromDate)
   const [appliedToDate, setAppliedToDate] = useState(toDate)
   const [dateFilterError, setDateFilterError] = useState('')
+  const [currency, setCurrency] = useState<'base' | 'reference'>('reference')
+  const [includeAssets, setIncludeAssets] = useState(includeAssetExpenses)
+  const amountValue = (amount: SankeyAmount) => currency === 'base' ? amount.base : amount.ref
   const initialPeriodMode = getPeriodModeForDateRange(fromDate, toDate)
   const [periodMode, setPeriodMode] = useState<'month' | 'year' | null>(
     initialPeriodMode === 'month' || initialPeriodMode === 'year' ? initialPeriodMode : null,
@@ -1126,6 +1131,10 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
     const cursor = getPeriodCursorForDateRange(fromDate)
     return { year: cursor.year, month: cursor.month }
   })
+
+  useEffect(() => {
+    setIncludeAssets(includeAssetExpenses)
+  }, [includeAssetExpenses])
 
   const applyPeriod = (cursor: { year: number; month: number }, mode: 'year' | 'month') => {
     const from = getLocalDateInputValueFromDate(mode === 'year'
@@ -1201,8 +1210,9 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
     setIsLoading(true)
     setResult(null)
 
-    const incomeFilters: Record<string, string> = { trType: 'INCOME' }
-    const expenseFilters: Record<string, string> = { trType: 'EXPENSE' }
+    const assetFilter: Record<string, string> = includeAssets ? {} : { boRemindMe: '0' }
+    const incomeFilters: Record<string, string> = { trType: 'INCOME', ...assetFilter }
+    const expenseFilters: Record<string, string> = { trType: 'EXPENSE', ...assetFilter }
 
     let startDate: string | undefined
     let endDate: string | undefined
@@ -1231,12 +1241,12 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
            incomeData.rows.forEach((row) => {
              const dest = String(row.trDestination || 'Unknown')
              const amount = readRow(row)
-             if (amount.base !== 0) incomes.set(dest, amount)
+             if (amount.base !== 0 || amount.ref !== 0) incomes.set(dest, amount)
            })
            expenseData.rows.forEach((row) => {
              const dest = String(row.trDestination || 'Unknown')
              const amount = readRow(row)
-             if (amount.base !== 0) expenses.set(dest, amount)
+             if (amount.base !== 0 || amount.ref !== 0) expenses.set(dest, amount)
            })
 
            setResult({ incomes, expenses, error: '' })
@@ -1252,7 +1262,7 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
       })
 
     return () => { cancelled = true }
-  }, [isRemote, appliedFromDate, appliedToDate])
+  }, [isRemote, includeAssets, appliedFromDate, appliedToDate])
 
   if (!isRemote) {
     return <p className='monthly-widget__note'>Sankey este disponibil cu o conexiune API remote.</p>
@@ -1263,6 +1273,15 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
 
   return (
     <div className='monthly-widget' style={{ display: 'grid', gap: '12px' }}>
+      <label style={{ display: 'flex', alignItems: 'center', gap: '8px', justifySelf: 'start' }}>
+        <input
+          type='checkbox'
+          checked={includeAssets}
+          disabled={isLoading}
+          onChange={(event) => setIncludeAssets(event.target.checked)}
+        />
+        Including Assets as Expenses
+      </label>
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' }}>
         <input type='date' aria-label='From date' value={fromDateInput} onChange={(event) => {
             setFromDateInput(event.target.value)
@@ -1307,11 +1326,15 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
 
       {isLoading ? (
         <p role='status' className='monthly-widget__note'>Loading Sankey data...</p>
-      ) : incomes.size === 0 && expenses.size === 0 ? (
+      ) : ![...incomes.values(), ...expenses.values()].some((amount) => amountValue(amount) > 0) ? (
         <p className='monthly-widget__note'>Nu exista date Income/Expense pentru perioada selectata.</p>
       ) : (() => {
-        const incomeEntries = Array.from(incomes.entries()).sort((a, b) => b[1].base - a[1].base)
-        const expenseEntries = Array.from(expenses.entries()).sort((a, b) => b[1].base - a[1].base)
+        const incomeEntries = Array.from(incomes.entries())
+          .filter(([, amount]) => amountValue(amount) > 0)
+          .sort((a, b) => amountValue(b[1]) - amountValue(a[1]))
+        const expenseEntries = Array.from(expenses.entries())
+          .filter(([, amount]) => amountValue(amount) > 0)
+          .sort((a, b) => amountValue(b[1]) - amountValue(a[1]))
 
         const sumOf = (entries: Array<[string, SankeyAmount]>): SankeyAmount => entries.reduce(
           (acc, [, v]) => ({ base: acc.base + v.base, ref: acc.ref + v.ref }),
@@ -1319,18 +1342,15 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
         )
         const totalIncomeAmt = sumOf(incomeEntries)
         const totalExpenseAmt = sumOf(expenseEntries)
-        const totalIncome = totalIncomeAmt.base
+        const totalIncome = amountValue(totalIncomeAmt)
         const savingsAmt: SankeyAmount = {
           base: Math.max(0, totalIncomeAmt.base - totalExpenseAmt.base),
           ref: Math.max(0, totalIncomeAmt.ref - totalExpenseAmt.ref),
         }
-        const rightEntries: Array<{ name: string; amount: SankeyAmount; kind: 'expense' | 'savings' }> = [
-          ...expenseEntries.map(([name, amount]) => ({ name, amount, kind: 'expense' as const })),
-          ...(savingsAmt.base > 0 ? [{ name: 'Savings', amount: savingsAmt, kind: 'savings' as const }] : []),
-        ]
-        const flowTotal = Math.max(totalIncomeAmt.base, totalExpenseAmt.base + savingsAmt.base, 1)
+        const rightEntries = expenseEntries.map(([name, amount]) => ({ name, amount }))
+        const flowTotal = Math.max(totalIncome, amountValue(totalExpenseAmt) + amountValue(savingsAmt), 1)
 
-        // One common scale (px per base-currency unit) for every node and ribbon.
+        // One common scale (px per selected-currency unit) for every node and ribbon.
         const GAP = 14
         const TOP = 70
         const AVAILABLE = 520
@@ -1340,15 +1360,17 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
 
         const NODE_W = 20
         const X1 = 280 // right edge of column 1
-        const X2 = 620 // column 2 left edge
-        const X3 = 920 // column 3 left edge
+        const X2 = 500 // Total Income
+        const X3 = X2 + NODE_W // Total Expense, adjacent to Total Income
+        const X4 = 920 // expense categories
+        const savingsEndX = (X2 + NODE_W + X4) / 2
         const LEADER = 26
 
         type Seg = { name: string; amount: SankeyAmount; y: number; h: number; labelY: number }
         const stack = <T extends { amount: SankeyAmount }>(items: T[]) => {
           let y = TOP
           return items.map((item) => {
-            const h = item.amount.base * k
+            const h = amountValue(item.amount) * k
             const seg = { ...item, y, h, labelY: y + h / 2 }
             y += h + GAP
             return seg
@@ -1366,14 +1388,24 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
         spread(rightSegs)
 
         const bottomOf = (segs: Seg[]) => segs.reduce((m, s) => Math.max(m, s.y + s.h, s.labelY + LABEL_GAP / 2), TOP)
+        const expenseBarsBottom = rightSegs.reduce((bottom, seg) => Math.max(bottom, seg.y + seg.h), TOP)
         const midH = totalIncome * k
-        const contentBottom = Math.max(bottomOf(leftSegs), bottomOf(rightSegs), TOP + midH)
+        const expenseH = amountValue(totalExpenseAmt) * k
+        const savingsH = amountValue(savingsAmt) * k
+        const contentBottom = Math.max(bottomOf(leftSegs), bottomOf(rightSegs), TOP + midH, TOP + expenseH)
         const midY = TOP + Math.max(0, (Math.min(contentBottom - TOP, AVAILABLE) - midH) / 2)
-        const svgHeight = contentBottom + 40
+        const expenseY = midY
+        const savingsTargetY = savingsH > 0 ? Math.max(midY + expenseH, expenseBarsBottom) + GAP : 0
+        const svgHeight = Math.max(contentBottom, savingsTargetY + savingsH) + 40
 
         const ribbon = (xa: number, ya0: number, ya1: number, xb: number, yb0: number, yb1: number) => {
           const xm = (xa + xb) / 2
           return `M ${xa} ${ya0} C ${xm} ${ya0}, ${xm} ${yb0}, ${xb} ${yb0} L ${xb} ${yb1} C ${xm} ${yb1}, ${xm} ${ya1}, ${xa} ${ya1} Z`
+        }
+        const curvedRibbon = (xa: number, ya0: number, ya1: number, xb: number, yb0: number, yb1: number) => {
+          const x1 = xa + (xb - xa) * 0.2
+          const x2 = xa + (xb - xa) * 0.8
+          return `M ${xa} ${ya0} C ${x1} ${ya0}, ${x2} ${yb0}, ${xb} ${yb0} L ${xb} ${yb1} C ${x2} ${yb1}, ${x1} ${ya1}, ${xa} ${ya1} Z`
         }
 
         // Income items -> Total Income (same order, same scale).
@@ -1383,37 +1415,55 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
           midCursorIn += seg.h
           return d
         })
-        // Total Income -> Expenses (+ Savings).
-        let midCursorOut = midY
-        const outRibbons = rightSegs.map((seg) => {
-          const d = ribbon(X2 + NODE_W, midCursorOut, midCursorOut + seg.h, X3, seg.y, seg.y + seg.h)
-          midCursorOut += seg.h
+        // Total Expense -> expense categories.
+        let expenseCursor = expenseY
+        const expenseRibbons = rightSegs.map((seg) => {
+          const d = ribbon(X3 + NODE_W, expenseCursor, expenseCursor + seg.h, X4, seg.y, seg.y + seg.h)
+          expenseCursor += seg.h
           return d
         })
+        const savingsRibbon = amountValue(savingsAmt) > 0
+          ? curvedRibbon(
+              X2 + NODE_W,
+              midY + expenseH,
+              midY + midH,
+              savingsEndX,
+              savingsTargetY,
+              savingsTargetY + savingsH,
+            )
+          : null
 
         const GREEN = '#2e8b57'
         const RED = '#c0392b'
-        const TEAL = '#16a085'
-        const fmtAmount = (a: SankeyAmount) =>
-          `${VALUE_SUM_FORMATTER.format(a.base)} ${currencies.base} / ${VALUE_SUM_FORMATTER.format(a.ref)} ${currencies.ref}`
+        const fmtAmount = (a: SankeyAmount) => SANKEY_AMOUNT_FORMATTER.format(amountValue(a))
 
         return (
           <svg viewBox={`0 0 1240 ${svgHeight}`} style={{ width: '100%', height: 'auto', borderRadius: '8px', backgroundColor: '#fafafa' }}>
             <text x={X1 - NODE_W} y='35' fontSize='15' fontWeight='bold' fill='#374151' textAnchor='end'>INCOME</text>
-            <text x={X2 + NODE_W / 2} y='35' fontSize='15' fontWeight='bold' fill='#374151' textAnchor='middle'>TOTAL</text>
-            <text x={X3} y='35' fontSize='15' fontWeight='bold' fill='#374151'>EXPENSES</text>
+            <text x={(X2 + X3 + NODE_W) / 2} y='35' fontSize='15' fontWeight='bold' fill='#374151' textAnchor='middle'>TOTAL</text>
+            <text x={X4} y='35' fontSize='15' fontWeight='bold' fill='#374151'>EXPENSES</text>
 
-            {/* Ribbons: thickness == base value * k */}
+            {/* Ribbons: thickness == selected-currency value * k */}
             {inRibbons.map((d, idx) => (
               <path key={`in-${idx}`} d={d} fill={GREEN} opacity='0.35'>
                 <title>{`${leftSegs[idx].name}: ${fmtAmount(leftSegs[idx].amount)}`}</title>
               </path>
             ))}
-            {outRibbons.map((d, idx) => (
-              <path key={`out-${idx}`} d={d} fill={rightSegs[idx].kind === 'savings' ? TEAL : RED} opacity='0.35'>
+            {expenseRibbons.map((d, idx) => (
+              <path key={`expense-${idx}`} d={d} fill={RED} opacity='0.35'>
                 <title>{`${rightSegs[idx].name}: ${fmtAmount(rightSegs[idx].amount)}`}</title>
               </path>
             ))}
+            {savingsRibbon && <path d={savingsRibbon} fill={GREEN} opacity='0.35'>
+              <title>{`Savings: ${fmtAmount(savingsAmt)}`}</title>
+            </path>}
+            {savingsRibbon && (
+              <>
+                <rect x={savingsEndX} y={savingsTargetY} width='12' height={Math.max(savingsH, 1)} fill={GREEN} />
+                <text x={savingsEndX + 18} y={savingsTargetY + savingsH / 2 - 4} fontSize='12' fontWeight='600' fill='#1f2937'>Savings</text>
+                <text x={savingsEndX + 18} y={savingsTargetY + savingsH / 2 + 10} fontSize='11' fill='#4b5563'>{fmtAmount(savingsAmt)}</text>
+              </>
+            )}
 
             {/* Column 1: income items */}
             {leftSegs.map((seg, idx) => {
@@ -1432,17 +1482,25 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
             {/* Column 2: Total Income */}
             <g>
               <rect x={X2} y={midY} width={NODE_W} height={Math.max(midH, 1)} fill={GREEN} />
-              <text x={X2 + NODE_W / 2} y={midY - 30} fontSize='12' fontWeight='700' fill='#1f2937' textAnchor='middle'>Total Income</text>
-              <text x={X2 + NODE_W / 2} y={midY - 14} fontSize='11' fill='#4b5563' textAnchor='middle'>{fmtAmount(totalIncomeAmt)}</text>
             </g>
 
-            {/* Column 3: expenses, then savings */}
+            {/* Column 3: Total Expense */}
+            <g>
+              <rect x={X3} y={expenseY} width={NODE_W} height={Math.max(expenseH, 1)} fill={RED} />
+              <text x={X3} y={expenseY - 30} fontSize='12' fontWeight='700' fill='#1f2937' textAnchor='start'>Expenses</text>
+              <text x={X3} y={expenseY - 14} fontSize='11' fill='#4b5563' textAnchor='start'>{fmtAmount(totalExpenseAmt)}</text>
+            </g>
+
+            <text x={X2 + NODE_W - 8} y={midY + midH + 14} fontSize='12' fontWeight='700' fill='#1f2937' textAnchor='end'>Income</text>
+            <text x={X2 + NODE_W - 8} y={midY + midH + 28} fontSize='11' fill='#4b5563' textAnchor='end'>{fmtAmount(totalIncomeAmt)}</text>
+
+            {/* Column 4: expense categories */}
             {rightSegs.map((seg, idx) => {
-              const nodeEdge = X3 + NODE_W
+              const nodeEdge = X4 + NODE_W
               const cy = seg.y + seg.h / 2
               return (
                 <g key={`right-${idx}`}>
-                  <rect x={X3} y={seg.y} width={NODE_W} height={Math.max(seg.h, 1)} fill={seg.kind === 'savings' ? TEAL : RED} />
+                  <rect x={X4} y={seg.y} width={NODE_W} height={Math.max(seg.h, 1)} fill={RED} />
                   <polyline points={`${nodeEdge},${cy} ${nodeEdge + LEADER / 2},${cy} ${nodeEdge + LEADER / 2},${seg.labelY} ${nodeEdge + LEADER},${seg.labelY}`} fill='none' stroke='#9ca3af' strokeWidth='1' />
                   <text x={nodeEdge + LEADER + 6} y={seg.labelY - 7} fontSize='12' fontWeight='600' fill='#1f2937' dominantBaseline='middle'>{seg.name}</text>
                   <text x={nodeEdge + LEADER + 6} y={seg.labelY + 8} fontSize='11' fill='#4b5563' dominantBaseline='middle'>{fmtAmount(seg.amount)}</text>
@@ -1453,6 +1511,14 @@ function SankeyWidget({ isRemote, currencies, fromDate, toDate, onDateRangeChang
         )
 
       })()}
+      <div className='budget-currency-toggle' role='group' aria-label='Currency'>
+        <button type='button' aria-pressed={currency === 'base'} onClick={() => setCurrency('base')}>
+          Base ({currencies.base})
+        </button>
+        <button type='button' aria-pressed={currency === 'reference'} onClick={() => setCurrency('reference')}>
+          Reference ({currencies.ref})
+        </button>
+      </div>
     </div>
   )
 }
@@ -5594,6 +5660,7 @@ function FinanceApp() {
         {activeMenu === 'sankey' && (
           <SankeyWidget
             isRemote={isRemoteSource}
+            includeAssetExpenses={dashboardIncludeAssetExpenses}
             currencies={currencies}
             fromDate={appliedFromDate}
             toDate={appliedToDate}
