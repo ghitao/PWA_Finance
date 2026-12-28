@@ -48,7 +48,7 @@ type ApiRow = Record<string, unknown>
 export type GetItemsRequest = {
   table: string
   search?: string
-  filters?: Record<string, string>
+  filters?: Record<string, string | string[]>
   orderBy?: string
   orderDir?: 'ASC' | 'DESC'
   /** Inclusive lower bound for trDate, unix epoch in milliseconds (sent as string). */
@@ -1200,8 +1200,11 @@ export async function updateSettingDetails(id: number, fields: EditableSettingFi
 function normalizeRequest(request: GetItemsRequest): GetItemsRequest {
   const filters = Object.fromEntries(
     Object.entries(request.filters ?? {})
-      .map(([key, value]) => [key, String(value ?? '').trim()] as const)
-      .filter(([, value]) => value.length > 0),
+      .map(([key, value]) => [
+        key,
+        Array.isArray(value) ? value.map((item) => String(item).trim()).filter(Boolean) : String(value ?? '').trim(),
+      ] as const)
+      .filter(([, value]) => Array.isArray(value) ? value.length > 0 : value.length > 0),
   )
 
   return {

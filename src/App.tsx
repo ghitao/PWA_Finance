@@ -905,7 +905,7 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
   currencies: CurrencyLabels
   fromDate: string
   toDate: string
-  show: 'INCOME' | 'EXPENSE' | 'ACCOUNTS'
+  show: 'INCOME' | 'EXPENSE' | 'ACCOUNTS' | 'PARTNER_ACCOUNTS'
   onBarClick?: (from: string, to: string) => void
 }) {
   const handleBar = (label: string) => {
@@ -937,7 +937,7 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
       : show === 'ACCOUNTS'
         ? item.sum_trValueRef ?? item.trValueRef ?? 0
         : item.sum_trValueRef_Dest ?? item.trValueRef_Dest ?? 0)
-    const value = Number.isFinite(rawValue) ? (show === 'ACCOUNTS' ? rawValue : Math.abs(rawValue)) : 0
+    const value = Number.isFinite(rawValue) ? (show === 'ACCOUNTS' || show === 'PARTNER_ACCOUNTS' ? rawValue : Math.abs(rawValue)) : 0
     totals.set(key, (totals.get(key) ?? 0) + value)
   })
   const now = new Date()
@@ -970,24 +970,17 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
     return { label: bar.label, value: runningTotal }
   })]
 
-  const minValue = Math.min(0, ...bars.map((b) => b.value))
-  const maxValue = Math.max(0, ...bars.map((b) => b.value), 1)
-  const magnitude = Math.pow(10, Math.floor(Math.log10(Math.max(Math.abs(minValue), maxValue, 1))))
-  const niceStep = [1, 2, 2.5, 5, 10].map((m) => m * magnitude / 2).find((s) => (maxValue - minValue) / s <= 6) ?? magnitude * 5
-  const yMin = Math.floor(minValue / niceStep) * niceStep
-  const yMax = Math.ceil(maxValue / niceStep) * niceStep
+  const combinedMinValue = Math.min(0, ...bars.map((b) => b.value), ...cumulative.map((p) => p.value))
+  const combinedMaxValue = Math.max(0, ...bars.map((b) => b.value), ...cumulative.map((p) => p.value), 1)
+  const magnitude = Math.pow(10, Math.floor(Math.log10(Math.max(Math.abs(combinedMinValue), combinedMaxValue, 1))))
+  const niceStep = [1, 2, 2.5, 5, 10].map((m) => m * magnitude / 2).find((s) => (combinedMaxValue - combinedMinValue) / s <= 6) ?? magnitude * 5
+  const yMin = Math.floor(combinedMinValue / niceStep) * niceStep
+  const yMax = Math.ceil(combinedMaxValue / niceStep) * niceStep
   const ticks: number[] = []
   for (let t = yMin; t <= yMax + niceStep / 2; t += niceStep) ticks.push(t)
-  const cumulativeMin = Math.min(0, ...cumulative.map((point) => point.value))
-  const cumulativeMax = Math.max(0, ...cumulative.map((point) => point.value), 1)
-  const cumulativeMagnitude = Math.pow(10, Math.floor(Math.log10(Math.max(Math.abs(cumulativeMin), cumulativeMax, 1))))
-  const cumulativeStep = [1, 2, 2.5, 5, 10]
-    .map((m) => m * cumulativeMagnitude / 2)
-    .find((step) => (cumulativeMax - cumulativeMin) / step <= 6) ?? cumulativeMagnitude * 5
-  const cumulativeYMin = Math.floor(cumulativeMin / cumulativeStep) * cumulativeStep
-  const cumulativeYMax = Math.ceil(cumulativeMax / cumulativeStep) * cumulativeStep
-  const cumulativeTicks: number[] = []
-  for (let t = cumulativeYMin; t <= cumulativeYMax + cumulativeStep / 2; t += cumulativeStep) cumulativeTicks.push(t)
+  const cumulativeYMin = yMin
+  const cumulativeYMax = yMax
+  const cumulativeTicks: number[] = ticks
 
   const MARGIN = { left: 70, right: 120, top: 32, bottom: 56 }
   const slot = monthly ? 22 : 48
@@ -1040,7 +1033,7 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
                   y={y}
                   width={barW}
                   height={Math.max(0, Math.abs(zeroY - valueY))}
-                  fill={show === 'EXPENSE' || (show === 'ACCOUNTS' && bar.value < 0) ? '#c0392b' : '#2e8b57'}
+                  fill={show === 'EXPENSE' || ((show === 'ACCOUNTS' || show === 'PARTNER_ACCOUNTS') && bar.value < 0) ? '#c0392b' : '#2e8b57'}
                   rx='2'
                 >
                   <title>{`${bar.label}: ${VALUE_SUM_FORMATTER.format(bar.value)} ${unit}`}</title>
@@ -3078,7 +3071,7 @@ function FinanceApp() {
     return explicitValue !== undefined ? ['true', '1', 'yes', 'da', 'on'].includes(explicitValue) : entry.boEnabled
   })
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
-  const [historyShow, setHistoryShow] = useState<'INCOME' | 'EXPENSE' | 'ACCOUNTS'>('EXPENSE')
+  const [historyShow, setHistoryShow] = useState<'INCOME' | 'EXPENSE' | 'ACCOUNTS'| 'PARTNER_ACCOUNTS'>('EXPENSE')
   const [historyCategory, setHistoryCategory] = useState(HISTORY_TOTAL)
   const [historyPeriodType, setHistoryPeriodType] = useState<'monthly' | 'yearly'>('monthly')
   const [historyItems, setHistoryItems] = useState<Record<string, unknown>[]>([])
@@ -3096,6 +3089,7 @@ function FinanceApp() {
   const [historyYearMode, setHistoryYearMode] = useState(true)
   const [historyYear, setHistoryYear] = useState(() => new Date().getFullYear())
   const [historyDateError, setHistoryDateError] = useState('')
+  const [historyShowDisabled, setHistoryShowDisabled] = useState(false)
   useEffect(() => {
     if (activeMenu !== 'history' || !historyCategory) {
       if (!historyCategory) {
@@ -3114,11 +3108,13 @@ function FinanceApp() {
       const [year, month, day] = value.split('-').map(Number)
       return String(endOfDay ? new Date(year, month - 1, day, 23, 59, 59).getTime() : new Date(year, month - 1, day).getTime())
     }
-    const filters: Record<string, string> = historyShow === 'ACCOUNTS'
-      ? historyCategory === HISTORY_ALL ? {} : { trSource: historyCategory }
-      : historyCategory === HISTORY_TOTAL
-        ? { trType: historyShow }
-        : { trDestination: historyCategory, trType: historyShow }
+    const filters: Record<string, string | string[]> = historyShow === 'ACCOUNTS'
+      ? historyCategory === HISTORY_ALL ? { trType: ['INCOME', 'EXPENSE', 'LEND', 'LOAN'] } : { trSource: historyCategory }
+      : historyShow === 'PARTNER_ACCOUNTS'
+        ? (historyCategory === HISTORY_TOTAL ? { trType: ['LEND', 'LOAN'], internalNote: '0' } : { trDestination: historyCategory, internalNote: '0' })
+        : historyCategory === HISTORY_TOTAL
+          ? { trType: historyShow }
+          : { trDestination: historyCategory, trType: historyShow }
     const sumBy = historyShow === 'ACCOUNTS'
       ? ['trValueBase', 'trValueRef']
       : ['trValueBase_Dest', 'trValueRef_Dest']
@@ -5185,7 +5181,7 @@ function FinanceApp() {
                   aria-label='Show'
                   value={historyShow}
                   onChange={(event) => {
-                    const show = event.target.value as 'INCOME' | 'EXPENSE' | 'ACCOUNTS'
+                    const show = event.target.value as 'INCOME' | 'EXPENSE' | 'ACCOUNTS'| 'PARTNER_ACCOUNTS'
                     setHistoryShow(show)
                     setHistoryCategory(show === 'ACCOUNTS' ? HISTORY_ALL : HISTORY_TOTAL)
                   }}
@@ -5194,6 +5190,7 @@ function FinanceApp() {
                   <option value='INCOME'>Income</option>
                   <option value='EXPENSE'>Expense</option>
                   <option value='ACCOUNTS'>Accounts</option>
+                    <option value='PARTNER_ACCOUNTS'>PartnerAccounts</option>
                 </select>
               </label>
               <label style={{ display: 'grid', gap: '6px' }}>
@@ -5209,10 +5206,12 @@ function FinanceApp() {
                     {historyShow === 'ACCOUNTS' ? 'All' : 'Total'}
                   </option>
                   {(historyShow === 'INCOME'
-                    ? settingsMenuValues.incomes.filter((entry) => entry.boEnabled && entry.name)
+                    ? settingsMenuValues.incomes.filter((entry) => historyShowDisabled || entry.boEnabled).filter((entry) => entry.name)
                     : historyShow === 'ACCOUNTS'
-                      ? settingsMenuValues.accounts.filter((entry) => entry.boEnabled && entry.name)
-                      : settingsMenuValues.categories.filter((entry) => entry.boEnabled && entry.name)).map((entry) => (
+                      ? settingsMenuValues.accounts.filter((entry) => historyShowDisabled || entry.boEnabled).filter((entry) => entry.name)
+                      : historyShow === 'PARTNER_ACCOUNTS'
+                      ? settingsMenuValues.partner_accounts.filter((entry) => historyShowDisabled || entry.boEnabled).filter((entry) => entry.name)
+                      : settingsMenuValues.categories.filter((entry) => historyShowDisabled || entry.boEnabled).filter((entry) => entry.name)).map((entry) => (
                     <option key={entry.id ?? entry.name} value={entry.name}>{entry.name}</option>
                   ))}
                 </select>
@@ -5230,6 +5229,14 @@ function FinanceApp() {
                 </select>
               </label>
             </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '13px', color: '#374151' }}>
+              <input
+                type='checkbox'
+                checked={historyShowDisabled}
+                onChange={(event) => setHistoryShowDisabled(event.target.checked)}
+              />
+              ShowDisabled
+            </label>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '10px' }}>
               <input type='date' aria-label='From date' value={historyFromInput} onChange={(event) => {
                   setHistoryFromInput(event.target.value)
@@ -5288,8 +5295,9 @@ function FinanceApp() {
                 show={historyShow}
                 onBarClick={(from, to) => {
                   const isAccounts = historyShow === 'ACCOUNTS'
+                  const transactionType = historyShow === 'PARTNER_ACCOUNTS' ? 'all' : isAccounts ? 'all' : historyShow
                   void openTransactionsFromExpenses(
-                    isAccounts ? 'all' : historyShow,
+                    transactionType,
                     isAccounts || historyCategory === HISTORY_TOTAL ? 'all' : historyCategory,
                     from,
                     to,
