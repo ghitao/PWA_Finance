@@ -1,6 +1,7 @@
 import { type ChangeEvent, type FormEvent, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { formatAmountInput, noteDestinationSign, noteTransactionAmounts, parseAmount, serializeAmount } from './amount'
+import { formNoteType, storedNoteType } from './noteTypes'
 import { getLatestLocalCurrencyRows, getLocalBudgetDestinationTotals, getLocalCurrencyRate, getLocalExpenseDestinationTotals, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
 import { currencyDateTimestamp } from './sqlite/currencyDate'
 import type { LatestCurrencyRow } from './sqlite/currencyRows'
@@ -3551,9 +3552,10 @@ function FinanceApp() {
     const id = Number(get('id'))
     const storedType = get('trType')
     const storedSubType = get('trSubType').trim().toUpperCase()
-    const type = storedType.trim().toUpperCase() === 'BUDGET'
+    const formType = formNoteType(storedType, get('internalNote'))
+    const type = formType === 'BUDGET'
       ? NEW_NOTE_TYPES.find((item) => item.value === `BUDGET_${storedSubType || 'EXPENSE'}`)
-      : NEW_NOTE_TYPES.find((item) => item.value === storedType)
+      : NEW_NOTE_TYPES.find((item) => item.value === formType)
     setTransactionActionError('')
     if (mode === 'edit' && (!Number.isSafeInteger(id) || id <= 0)) return setTransactionActionError('Tranzactia nu are un ID valid.')
     if (!type) return setTransactionActionError(`Tipul "${get('trType')}" nu este suportat.`)
@@ -3701,13 +3703,12 @@ function FinanceApp() {
 
       const fields: Record<string, string> = {
         trDate: String(dateMs),
-        trType: isBudget ? 'BUDGET' : noteType.value,
+        ...storedNoteType(noteType.value),
         trDescription: newNoteDescription,
         trEvent_id: eventEntry?.id ? String(eventEntry.id) : '',
         trOwner: 'own',
           boRemindMe: '0',
         boAssetFlag: '0',
-        internalNote: '0',
         trDestination_id: String(destinationSettingEntry.id),
         ...noteTransactionAmounts(noteType.value, value1, isBudget ? value1 : value2!,
           dest[0], dest[1], isBudget ? dest[0] : source[0], isBudget ? dest[1] : source[1]),
