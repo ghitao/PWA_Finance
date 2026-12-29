@@ -126,6 +126,16 @@ function toOptionalNumber(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
+// Settings rows with Type = 'asset' are split by subType into the 'fix' / 'financial' groups.
+function settingsKey(type: string, subType: string): (typeof SETTINGS_TYPES)[number] | null {
+  const normalizedType = type.trim().toLowerCase()
+  if (normalizedType === 'asset') {
+    const normalizedSubType = subType.trim().toLowerCase()
+    return normalizedSubType === 'fix' || normalizedSubType === 'financial' ? normalizedSubType : null
+  }
+  return (SETTINGS_TYPES as readonly string[]).includes(normalizedType) ? (normalizedType as (typeof SETTINGS_TYPES)[number]) : null
+}
+
 const SETTINGS_TYPES = [
   'accounts',
   'partner_accounts',
@@ -137,6 +147,7 @@ const SETTINGS_TYPES = [
   'basecurrency',
   'referencecurrency',
   'fix',
+  'financial',
   'dashboard preferences',
   'advisor preferences',
   'fixerio_key',
@@ -871,7 +882,7 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
     // Don't block transactions if settings fail; not cached -> retried on the next request.
     console.warn('db-api: incarcarea settings a esuat, continui fara setari.', error)
     cache.settingsError = error instanceof Error ? error.message : String(error)
-    return { accounts: [], partner_accounts: [], categories: [], meters: [], events: [], incomes: [], currencies: [], basecurrency: [], referencecurrency: [], fix: [], 'dashboard preferences': [], 'advisor preferences': [], fixerio_key: [] }
+    return { accounts: [], partner_accounts: [], categories: [], meters: [], events: [], incomes: [], currencies: [], basecurrency: [], referencecurrency: [], fix: [], financial: [], 'dashboard preferences': [], 'advisor preferences': [], fixerio_key: [] }
   }
 
   const grouped: SettingsMenuValues = {
@@ -885,14 +896,15 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
     basecurrency: [],
     referencecurrency: [],
     fix: [],
+    financial: [],
     'dashboard preferences': [],
     'advisor preferences': [],
     fixerio_key: [],
   }
 
   for (const row of rows) {
-    const type = toText(getField(row, 'Type')).trim().toLowerCase() as (typeof SETTINGS_TYPES)[number]
-    if (!SETTINGS_TYPES.includes(type)) {
+    const type = settingsKey(toText(getField(row, 'Type')), toText(getField(row, 'subType', 'sub_type')))
+    if (!type) {
       continue
     }
 
@@ -1093,8 +1105,7 @@ export type NewSettingFields = EditableSettingFields & {
 
 /** Inserts a settings row; the server must explicitly confirm success. */
 export async function addSetting(fields: NewSettingFields): Promise<void> {
-  const type = fields.Type.trim().toLowerCase() as (typeof SETTINGS_TYPES)[number]
-  if (!SETTINGS_TYPES.includes(type)) throw new Error('Categoria selectata nu este valida.')
+  if (!settingsKey(fields.Type, fields.subType)) throw new Error('Categoria selectata nu este valida.')
   if (!fields.Name.trim()) throw new Error('Name nu poate fi gol.')
 
   const response = await fetchWithAuth(DB_API_URL, {
@@ -1160,8 +1171,8 @@ export async function deleteSetting(id: number): Promise<void> {
 /** Updates editable fields on a settings row, requiring explicit API confirmation. */
 export async function updateSettingDetails(id: number, fields: EditableSettingFields): Promise<void> {
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Setarea nu are un ID valid.')
-  const type = fields.Type.trim().toLowerCase() as (typeof SETTINGS_TYPES)[number]
-  if (!SETTINGS_TYPES.includes(type)) throw new Error('Categoria selectata nu este valida.')
+  const type = settingsKey(fields.Type, fields.subType)
+  if (!type) throw new Error('Categoria selectata nu este valida.')
 
   const settingsAtRequest = cache.settings
   const response = await fetchWithAuth(DB_API_URL, {

@@ -33,6 +33,7 @@ export type SettingsMenuValues = {
   basecurrency: SettingsMenuEntry[]
   referencecurrency: SettingsMenuEntry[]
   fix: SettingsMenuEntry[]
+  financial: SettingsMenuEntry[]
   'dashboard preferences': SettingsMenuEntry[]
   'advisor preferences': SettingsMenuEntry[]
   fixerio_key: SettingsMenuEntry[]
@@ -491,7 +492,8 @@ function loadSettingsMenuValues(db: InstanceType<SqlJsStatic['Database']>): Sett
     currencies: loadSettingsRowsByType(db, 'currencies'),
     basecurrency: loadSettingsRowsByType(db, 'basecurrency'),
     referencecurrency: loadSettingsRowsByType(db, 'referencecurrency'),
-    fix: loadSettingsRowsByType(db, 'fix'),
+    fix: loadSettingsRowsByType(db, 'asset').filter((row) => row.subType.toLowerCase() === 'fix'),
+    financial: loadSettingsRowsByType(db, 'asset').filter((row) => row.subType.toLowerCase() === 'financial'),
     'dashboard preferences': loadSettingsRowsByType(db, 'dashboard preferences'),
     'advisor preferences': loadSettingsRowsByType(db, 'advisor preferences'),
     fixerio_key: loadSettingsRowsByType(db, 'fixerio_key'),

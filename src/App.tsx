@@ -50,7 +50,7 @@ declare const __BUILD_DATE__: string
 declare const __GIT_COMMIT__: string
 declare const __GIT_DIRTY__: boolean
 
-type MenuItem = 'dashboard' | 'comenzi' | 'tranzactii' | 'expenses' | 'budget' | 'meters' | 'setari' | 'new-note' | 'fixer-log' | 'history' | 'sankey'
+type MenuItem = 'dashboard' | 'assets' | 'comenzi' | 'tranzactii' | 'expenses' | 'budget' | 'meters' | 'setari' | 'new-note' | 'fixer-log' | 'history' | 'sankey'
 const MENU_TITLES: Record<MenuItem, string> = {
   'new-note': 'New Note',
   dashboard: 'Dashboard',
@@ -58,6 +58,7 @@ const MENU_TITLES: Record<MenuItem, string> = {
   expenses: 'Expenses',
   budget: 'Budget',
   meters: 'Meters',
+  assets: 'Assets',
   setari: 'Settings',
   comenzi: 'Commands',
   'fixer-log': 'Currency Log',
@@ -66,7 +67,7 @@ const MENU_TITLES: Record<MenuItem, string> = {
 }
 type SortColumn = 'date' | 'value'
 type SortDirection = 'asc' | 'desc'
-type SettingsSubmenuKey = 'accounts' | 'partner_accounts' | 'categories' | 'meters' | 'events' | 'incomes' | 'currencies' | 'basecurrency' | 'referencecurrency' | 'fix' | 'dashboard preferences' | 'advisor preferences' | 'fixerio_key'
+type SettingsSubmenuKey = 'accounts' | 'partner_accounts' | 'categories' | 'meters' | 'events' | 'incomes' | 'currencies' | 'basecurrency' | 'referencecurrency' | 'fix' | 'financial' | 'dashboard preferences' | 'advisor preferences' | 'fixerio_key'
 type NewNoteSettingsKey = 'incomes' | 'accounts' | 'categories' | 'partner_accounts' | 'fix' | 'meters'
 const TRANSACTION_DESKTOP_HEADERS = ['Date', 'Type', 'Account', 'For', 'Event', 'Description', 'Value'] as const
 const DEFAULT_TRANSACTIONS_PAGE_SIZE = 100
@@ -116,6 +117,7 @@ const EMPTY_SETTINGS_MENU: InspectedDbInfo['settingsMenu'] = {
   basecurrency: [],
   referencecurrency: [],
   fix: [],
+  financial: [],
   'dashboard preferences': [],
   'advisor preferences': [],
   fixerio_key: [],
@@ -137,6 +139,7 @@ const SETTINGS_SUBMENUS: Array<{ key: SettingsSubmenuKey; label: string }> = [
   { key: 'basecurrency', label: 'Base Currency' },
   { key: 'referencecurrency', label: 'Reference Currency' },
   { key: 'fix', label: 'Assets' },
+  { key: 'financial', label: 'Financial' },
   { key: 'dashboard preferences', label: 'Dashboard Preferences' },
   { key: 'advisor preferences', label: 'Advisor Preferences' },
   { key: 'fixerio_key', label: 'FixerIO_Key' },
@@ -144,7 +147,6 @@ const SETTINGS_SUBMENUS: Array<{ key: SettingsSubmenuKey; label: string }> = [
 const SETTINGS_SUBTYPE_OPTIONS: Partial<Record<SettingsSubmenuKey, string[]>> = {
   accounts: ['cash', 'credit', 'debit', 'deposit'],
   incomes: ['active', 'passive'],
-  fix: ['vehicle', 'property', 'furniture', 'household', 'electronics', 'jewelry', 'pension'],
   meters: ['apa', 'gas', 'electricity', 'distance', 'Tarif de baza zilnic'],
 }
 const METER_CURRENCY_BY_SUBTYPE: Record<string, string> = {
@@ -1596,6 +1598,234 @@ function AccountsWidget({ isRemote, accountNames, currencies }: { isRemote: bool
     </div>
   )
 }
+type TreemapRect<T> = { item: T; x: number; y: number; w: number; h: number }
+// Squarified treemap layout: returns rectangles with area proportional to item.size.
+function squarifyTreemap<T extends { size: number }>(items: T[], width: number, height: number): TreemapRect<T>[] {
+  const result: TreemapRect<T>[] = []
+  const rest = items.filter((item) => item.size > 0).sort((a, b) => b.size - a.size)
+  const total = rest.reduce((sum, item) => sum + item.size, 0)
+  if (total <= 0) return result
+  const scale = (width * height) / total
+  let x = 0
+  let y = 0
+  let w = width
+  let h = height
+  const worst = (areas: number[], side: number) => {
+    const sum = areas.reduce((a, b) => a + b, 0)
+    return Math.max((side * side * Math.max(...areas)) / (sum * sum), (sum * sum) / (side * side * Math.min(...areas)))
+  }
+  while (rest.length > 0) {
+    const side = Math.min(w, h)
+    const row: T[] = []
+    const areas: number[] = []
+    while (rest.length > 0) {
+      const next = rest[0].size * scale
+      if (areas.length === 0 || worst([...areas, next], side) <= worst(areas, side)) {
+        row.push(rest.shift()!)
+        areas.push(next)
+      } else break
+    }
+    const sum = areas.reduce((a, b) => a + b, 0)
+    if (w >= h) {
+      const colW = sum / h
+      let cy = y
+      row.forEach((item, i) => {
+        const rh = areas[i] / colW
+        result.push({ item, x, y: cy, w: colW, h: rh })
+        cy += rh
+      })
+      x += colW
+      w -= colW
+    } else {
+      const rowH = sum / w
+      let cx = x
+      row.forEach((item, i) => {
+        const rw = areas[i] / rowH
+        result.push({ item, x: cx, y, w: rw, h: rowH })
+        cx += rw
+      })
+      y += rowH
+      h -= rowH
+    }
+  }
+  return result
+}
+function treemapColor(name: string): string {
+  let hash = 0
+  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0
+  return `hsl(${(hash * 137) % 360} 55% 42%)`
+}
+
+function AssetsWidget({ isRemote, assets, currencies }: { isRemote: boolean; assets: Array<{ id?: number; name: string; currency: string; subType: string }>; currencies: CurrencyLabels }) {
+  const [rows, setRows] = useState<Record<string, unknown>[]>([])
+  const [error, setError] = useState('')
+  const [isLoading, setIsLoading] = useState(false)
+  const [currency, setCurrency] = useState<'base' | 'reference'>('reference')
+  const isExpanded = true
+  const [viewMode, setViewMode] = useState<'bars' | 'map'>('bars')
+  const [assetFilter, setAssetFilter] = useState<'all' | 'fix' | 'financial'>('all')
+  const [isFiltersCollapsed, setIsFiltersCollapsed] = useState(true)
+  useEffect(() => {
+    if (!isExpanded || !isRemote) {
+      setRows([])
+      return
+    }
+    let cancelled = false
+    setIsLoading(true)
+    setError('')
+    getItemsPage({ table: 'transactions', filters: { boAssetFlag: '1' }, groupBy: 'trEvent_id', sumBy: ['trValue_Dest', 'trValueBase_Dest', 'trValueRef_Dest'] })
+      .then((result) => {
+        if (cancelled) return
+        setRows(result.rows)
+      })
+      .catch((requestError: unknown) => {
+        if (!cancelled) {
+          setRows([])
+          setError(toErrorMessage(requestError))
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isExpanded, isRemote])
+  const selected = (row: { base: number; ref: number }) => currency === 'base' ? row.base : row.ref
+  const selectedCode = currency === 'base' ? currencies.base : currencies.ref
+  const byId = new Map(assets.filter((asset) => asset.id !== undefined).map((asset) => [String(asset.id), asset]))
+  const sortedRows = rows.map((row) => {
+    const id = String(row.trEvent_id ?? '')
+    const asset = byId.get(id)
+    return {
+      name: asset?.name || (id ? `Event ${id}` : 'Unknown'),
+      currency: asset?.currency ?? '',
+      subType: asset?.subType.trim().toLowerCase() ?? '',
+      value: Number(row.sum_trValue_Dest ?? row.trValue_Dest ?? 0) || 0,
+      base: Number(row.sum_trValueBase_Dest ?? row.trValueBase_Dest ?? 0) || 0,
+      ref: Number(row.sum_trValueRef_Dest ?? row.trValueRef_Dest ?? 0) || 0,
+    }
+  }).filter((row) => Math.abs(row.value) >= 5 && (assetFilter === 'all' || row.subType === assetFilter))
+    .sort((a, b) => selected(b) - selected(a))
+  const maxValue = Math.max(1, ...sortedRows.map((row) => Math.abs(selected(row))))
+  // Map: assets with an absolute value below MAP_OTHERS_THRESHOLD (in the selected currency) are grouped into 'Altele'.
+  const MAP_OTHERS_THRESHOLD = 1000
+  const mapBig = sortedRows.filter((row) => Math.abs(selected(row)) >= MAP_OTHERS_THRESHOLD)
+  const mapSmall = sortedRows.filter((row) => !mapBig.includes(row) && Math.abs(selected(row)) > 0)
+  const mapItems: Array<{ name: string; value: number; size: number; detail?: string }> = [
+    ...(mapSmall.length === 1 ? [...mapBig, mapSmall[0]] : mapBig).map((row) => ({ name: row.name, value: selected(row), size: Math.abs(selected(row)) })),
+    ...(mapSmall.length > 1
+      ? [{
+          name: 'Under 1k',
+          value: mapSmall.reduce((sum, row) => sum + Math.abs(selected(row)), 0),
+          size: mapSmall.reduce((sum, row) => sum + Math.abs(selected(row)), 0),
+          detail: mapSmall.map((row) => `: ${PERIOD_TOTAL_FORMATTER.format(selected(row))}`).join('\n'),
+        }]
+      : []),
+  ]
+  return (
+    <div className='budget-widget'>
+      <section className='monthly-widget'>
+        <button
+          type='button'
+          className='finance-collapsible-heading'
+          aria-expanded={!isFiltersCollapsed}
+          aria-controls='assets-filters-content'
+          onClick={() => setIsFiltersCollapsed((collapsed) => !collapsed)}
+        >
+          <strong className='finance-collapsible-heading__title'>Filters</strong>
+          <span aria-hidden='true'>{isFiltersCollapsed ? '+' : '−'}</span>
+        </button>
+        <div
+          id='assets-filters-content'
+          className='finance-collapsible-content expenses-filters-content'
+          hidden={isFiltersCollapsed}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <label htmlFor='assets-currency-filter'>Currency:</label>
+            <select
+              id='assets-currency-filter'
+              value={currency}
+              onChange={(event) => setCurrency(event.target.value as 'base' | 'reference')}
+              disabled={isLoading}
+              style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }}
+            >
+              <option value='base'>Base ({currencies.base})</option>
+              <option value='reference'>Reference ({currencies.ref})</option>
+            </select>
+            <label htmlFor='assets-type-filter'>Assets:</label>
+            <select
+              id='assets-type-filter'
+              value={assetFilter}
+              onChange={(event) => setAssetFilter(event.target.value as 'all' | 'fix' | 'financial')}
+              disabled={isLoading}
+              style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }}
+            >
+              <option value='all'>All</option>
+              <option value='fix'>Fix</option>
+              <option value='financial'>Financial</option>
+            </select>
+          </div>
+        </div>        {!isRemote && <p className='monthly-widget__note'>Conecteaza-te la API (Comenzi) ca sa vezi assets.</p>}
+        {error && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
+      </section>
+      {isRemote && (
+        <div className='monthly-widget'>
+      <div className='expenses-view-toggle' role='group' aria-label='Assets chart view'>
+        <button type='button' aria-pressed={viewMode === 'bars'} onClick={() => setViewMode('bars')}>Bars</button>
+        <button type='button' aria-pressed={viewMode === 'map'} onClick={() => setViewMode('map')}>Map</button>
+      </div>
+          <div className={`monthly-widget__rows${isLoading ? ' monthly-widget__rows--loading' : ''}`}>
+            {isLoading && rows.length === 0 && <p className='monthly-widget__note' role='status'>Loading assets...</p>}
+            {viewMode === 'map' && (
+              <div style={{ position: 'relative', width: '100%', aspectRatio: '100 / 60', background: '#fff' }}>
+                {squarifyTreemap(mapItems, 100, 60).map(({ item, x, y, w, h }) => (
+                  <div
+                    key={item.name}
+                    title={item.detail ?? `${item.name}: ${PERIOD_TOTAL_FORMATTER.format(item.value)} ${selectedCode}`}
+                    style={{
+                      position: 'absolute',
+                      left: `${x}%`,
+                      top: `${(y / 60) * 100}%`,
+                      width: `${w}%`,
+                      height: `${(h / 60) * 100}%`,
+                      boxSizing: 'border-box',
+                      border: '2px solid #fff',
+                      background: item.name === 'Altele' ? '#6b7280' : treemapColor(item.name),
+                      color: '#fff',
+                      padding: '4px 6px',
+                      overflow: 'hidden',
+                      fontSize: '12px',
+                      lineHeight: 1.25,
+                      textAlign: 'left',
+                    }}
+                  >
+                    <strong style={{ display: 'block', overflowWrap: 'anywhere' }}>{item.name}</strong>
+                    <span>{PERIOD_TOTAL_FORMATTER.format(item.value)} {selectedCode}</span>
+                  </div>
+                ))}
+              </div>
+            )}            {viewMode === 'bars' && sortedRows.map((row) => (
+              <div key={row.name} className='monthly-row'>
+                <div className='monthly-row__label'>{row.name}</div>
+                <div className='monthly-bar'>
+                  <div
+                    className={`monthly-bar__fill monthly-bar__fill--${selected(row) < 0 ? 'expense' : 'income'}`}
+                    style={{ width: `${(Math.abs(selected(row)) / maxValue) * 100}%` }}
+                  />
+                  <span className='monthly-bar__value'>
+                    {PERIOD_TOTAL_FORMATTER.format(row.value)} {row.currency} / {PERIOD_TOTAL_FORMATTER.format(selected(row))} {selectedCode}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ExpensesWidget({ isRemote, file, generation, includeAssetExpenses, eventNames, currencies, fromDate, toDate, onDateRangeChange, onBarClick }: {
   isRemote: boolean
   file: File | null
@@ -4777,7 +5007,9 @@ function FinanceApp() {
       return
     }
     const subTypeOptions = SETTINGS_SUBTYPE_OPTIONS[settingsEditDraft.type]
-    const subType = settingsEditDraft.subType.trim()
+    const isAssetType = settingsEditDraft.type === 'fix' || settingsEditDraft.type === 'financial'
+    // Assets are stored as Type = 'asset' with subType = 'fix' | 'financial'.
+    const subType = isAssetType ? settingsEditDraft.type : settingsEditDraft.subType.trim()
     const originalSubType = editingSetting.mode === 'edit' ? idMatches[0].subType : editingSetting.originalSubType
     const preservingLegacySubType = settingsEditDraft.type === editingSetting.originalType && subType === originalSubType
     if (subTypeOptions && !subTypeOptions.includes(subType) && !preservingLegacySubType) {
@@ -4800,7 +5032,8 @@ function FinanceApp() {
         currencies: 'currencies',
         basecurrency: 'baseCurrency',
         referencecurrency: 'referenceCurrency',
-        fix: 'fix',
+        fix: 'asset',
+        financial: 'asset',
         'dashboard preferences': 'Dashboard Preferences',
         'advisor preferences': 'Advisor Preferences',
         fixerio_key: 'FixerIO_Key',
@@ -5104,6 +5337,21 @@ function FinanceApp() {
               </button>
 
               <button
+                onClick={() => {
+                  setActiveMenu('assets')
+                  setIsCommandsOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: activeMenu === 'assets' ? '#e8f0ff' : 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {MENU_TITLES.assets}
+              </button>              <button
                 onClick={() => {
                   setActiveMenu('setari')
                   setIsCommandsOpen(false)
@@ -5772,7 +6020,13 @@ function FinanceApp() {
             onDateRangeChange={synchronizeDateRange}
           />
         )}
-        {activeMenu === 'sankey' && (
+        {activeMenu === 'assets' && (
+          <AssetsWidget
+            isRemote={isRemoteSource}
+            currencies={currencies}
+            assets={[...settingsMenuValues.fix, ...settingsMenuValues.financial]}
+          />
+        )}        {activeMenu === 'sankey' && (
           <SankeyWidget
             isRemote={isRemoteSource}
             includeAssetExpenses={dashboardIncludeAssetExpenses}
