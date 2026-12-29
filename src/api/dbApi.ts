@@ -601,6 +601,7 @@ function collectColumns(rows: ApiRow[]): string[] {
 
 type RemoteCache = {
   settings: SettingsMenuValues | null
+  settingsError: string | null
   availableTrTypes: Set<string>
   availableTrEvents: Set<string>
   distinctLoaded: boolean
@@ -610,6 +611,7 @@ type RemoteCache = {
 
 const cache: RemoteCache = {
   settings: null,
+  settingsError: null,
   availableTrTypes: new Set(),
   availableTrEvents: new Set(),
   distinctLoaded: false,
@@ -868,6 +870,7 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
   } catch (error) {
     // Don't block transactions if settings fail; not cached -> retried on the next request.
     console.warn('db-api: incarcarea settings a esuat, continui fara setari.', error)
+    cache.settingsError = error instanceof Error ? error.message : String(error)
     return { accounts: [], partner_accounts: [], categories: [], meters: [], events: [], incomes: [], currencies: [], basecurrency: [], referencecurrency: [], fix: [], 'dashboard preferences': [], 'advisor preferences': [], fixerio_key: [] }
   }
 
@@ -910,6 +913,9 @@ async function loadRemoteSettings(): Promise<SettingsMenuValues> {
     grouped[type].sort((a, b) => a.name.localeCompare(b.name))
   }
 
+  cache.settingsError = Object.values(grouped).every((entries) => entries.length === 0)
+    ? 'API-ul nu a returnat setari utilizabile pentru New Note.'
+    : null
   cache.settings = grouped
   return grouped
 }
@@ -1336,7 +1342,7 @@ const MONTHLY_TYPES: Array<{ key: MonthlyTotalsKey; trType: string }> = [
 
 /** Sums trValueBase / trValueRef per trType for a date interval (server-side, whole interval). */
 async function getPeriodTotals(start: Date, end: Date, includeAssetExpenses: boolean): Promise<MonthlyTotals> {
-  const filters = includeAssetExpenses ? undefined : { boRemindMe: '0' }
+  const filters = includeAssetExpenses ? undefined : { boAssetFlag: '0' }
   const result = await getDashboardItemsPage({
     table: 'transactions',
     filters,
@@ -1425,7 +1431,7 @@ export async function getBudgetDestinationTotals(
   const loadType = (trType: 'INCOME' | 'EXPENSE' | 'BUDGET', trSubType?: 'INCOME' | 'EXPENSE') => {
     const filters: Record<string, string> = { trType }
     if (trSubType) filters.trSubType = trSubType
-    if (!includeAssetExpenses) filters.boRemindMe = '0'
+    if (!includeAssetExpenses) filters.boAssetFlag = '0'
     return getDashboardItemsPage({
       table: 'transactions',
       filters,
@@ -1492,8 +1498,15 @@ export async function getExpenseDestinationTotals(
   const endDate = fromDate ? dayToEpochMs(toDate, 'end') : undefined
   const loadType = (trType: 'EXPENSE' | 'BUDGET') => {
     const filters: Record<string, string> = { trType }
-    if (!includeAssetExpenses) filters.boRemindMe = '0'
-    if (eventFilter?.trim()) filters.trEvent = eventFilter.trim()
+    if (!includeAssetExpenses) filters.boAssetFlag = '0'
+    if (eventFilter?.trim() && eventFilter.trim() !== 'all') {
+      const eventEntry = cache.settings?.events.find((e) => e.name === eventFilter.trim())
+      if (eventEntry?.id) {
+        filters.trEvent_id = String(eventEntry.id)
+      } else {
+        filters.trEvent = eventFilter.trim()
+      }
+    }
     return getDashboardItemsPage({
       table: 'transactions',
       filters,
@@ -1533,6 +1546,7 @@ export async function inspectRemoteDb(
       tableNames: ['settings', 'transactions'],
       latestTransactions: null,
       settingsMenu,
+      settingsError: cache.settingsError ?? undefined,
     }
   }
 
@@ -1548,14 +1562,23 @@ export async function inspectRemoteDb(
   // Value sort uses trValueBase (converted to base currency) so different currencies compare correctly.
   const orderBy = options.transactionsSortColumn === 'value' ? 'trValueBase' : 'trDate'
 
+  const eventFilterName = options.transactionsEventFilter?.trim()
+  const accountFilterName = options.transactionsAccountFilter?.trim()
+  const categoryFilterName = options.transactionsCategoryFilter?.trim()
+  const eventEntry = eventFilterName && eventFilterName !== 'all' ? settingsMenu.events.find((e) => e.name === eventFilterName) : undefined
+  const accountEntry = accountFilterName && accountFilterName !== 'all' ? settingsMenu.accounts.find((e) => e.name === accountFilterName) : undefined
+  const categoryEntry = categoryFilterName && categoryFilterName !== 'all'
+    ? [...settingsMenu.categories, ...settingsMenu.incomes, ...settingsMenu.partner_accounts].find((e) => e.name === categoryFilterName)
+    : undefined
+
   const baseRequest: GetItemsRequest = {
     table: 'transactions',
     search: options.transactionsDescriptionFilter?.trim() || undefined,
     filters: {
       trType: options.transactionsTypeFilter?.trim() ?? '',
-      trEvent: options.transactionsEventFilter?.trim() ?? '',
-      trSource: options.transactionsAccountFilter?.trim() ?? '',
-      trDestination: options.transactionsCategoryFilter?.trim() ?? '',
+      ...(eventEntry?.id ? { trEvent_id: String(eventEntry.id) } : eventFilterName && eventFilterName !== 'all' ? { trEvent: eventFilterName } : {}),
+      ...(accountEntry?.id ? { trSource_id: String(accountEntry.id) } : accountFilterName && accountFilterName !== 'all' ? { trSource: accountFilterName } : {}),
+      ...(categoryEntry?.id ? { trDestination_id: String(categoryEntry.id) } : categoryFilterName && categoryFilterName !== 'all' ? { trDestination: categoryFilterName } : {}),
     },
     orderBy,
     orderDir: options.transactionsSortDirection === 'asc' ? 'ASC' : 'DESC',
@@ -1611,6 +1634,7 @@ export async function inspectRemoteDb(
     tableNames: ['settings', 'transactions'],
     latestTransactions,
     settingsMenu,
+    settingsError: cache.settingsError ?? undefined,
   }
 }
 

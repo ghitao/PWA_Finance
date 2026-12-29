@@ -905,7 +905,7 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
   currencies: CurrencyLabels
   fromDate: string
   toDate: string
-  show: 'INCOME' | 'EXPENSE' | 'ACCOUNTS' | 'PARTNER_ACCOUNTS'
+  show: 'INCOME' | 'EXPENSE' | 'ACCOUNTS' | 'PARTNER_ACCOUNTS'| 'ASSETS'
   onBarClick?: (from: string, to: string) => void
 }) {
   const handleBar = (label: string) => {
@@ -937,7 +937,7 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
       : show === 'ACCOUNTS'
         ? item.sum_trValueRef ?? item.trValueRef ?? 0
         : item.sum_trValueRef_Dest ?? item.trValueRef_Dest ?? 0)
-    const value = Number.isFinite(rawValue) ? (show === 'ACCOUNTS' || show === 'PARTNER_ACCOUNTS' ? rawValue : Math.abs(rawValue)) : 0
+    const value = Number.isFinite(rawValue) ? (show === 'ACCOUNTS' || show === 'PARTNER_ACCOUNTS' || show === 'ASSETS' ? rawValue : Math.abs(rawValue)) : 0
     totals.set(key, (totals.get(key) ?? 0) + value)
   })
   const now = new Date()
@@ -1033,7 +1033,7 @@ function HistoryBarChart({ items, openingItems, periodType, currencies, fromDate
                   y={y}
                   width={barW}
                   height={Math.max(0, Math.abs(zeroY - valueY))}
-                  fill={show === 'EXPENSE' || ((show === 'ACCOUNTS' || show === 'PARTNER_ACCOUNTS') && bar.value < 0) ? '#c0392b' : '#2e8b57'}
+                  fill={show === 'EXPENSE' || ((show === 'ACCOUNTS' || show === 'PARTNER_ACCOUNTS' || show === 'ASSETS') && bar.value < 0) ? '#c0392b' : '#2e8b57'}
                   rx='2'
                 >
                   <title>{`${bar.label}: ${VALUE_SUM_FORMATTER.format(bar.value)} ${unit}`}</title>
@@ -1203,7 +1203,7 @@ function SankeyWidget({ isRemote, includeAssetExpenses, currencies, fromDate, to
     setIsLoading(true)
     setResult(null)
 
-    const assetFilter: Record<string, string> = includeAssets ? {} : { boRemindMe: '0' }
+    const assetFilter: Record<string, string> = includeAssets ? {} : { boAssetFlag: '0' }
     const incomeFilters: Record<string, string> = { trType: 'INCOME', ...assetFilter }
     const expenseFilters: Record<string, string> = { trType: 'EXPENSE', ...assetFilter }
 
@@ -2920,8 +2920,18 @@ function AuthScreen() {
 
 function FinanceApp() {
   const { data: authSession } = authClient.useSession()
-  const [activeMenu, setActiveMenu] = useState<MenuItem>('dashboard')
-  const [newNoteType, setNewNoteType] = useState('EXPENSE')
+  const [activeMenu, setActiveMenu] = useState<MenuItem>(() => {
+    const params = new URLSearchParams(window.location.search)
+    const path = window.location.pathname.replace(/^\//, '').toLowerCase()
+    if (path === 'newnote' || params.has('type')) return 'new-note'
+    if (path && Object.keys(MENU_TITLES).includes(path)) return path as MenuItem
+    return 'dashboard'
+  })
+  const [newNoteType, setNewNoteType] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    const type = params.get('type')?.trim().toUpperCase()
+    return NEW_NOTE_TYPES.some((t) => t.value === type) ? type! : 'EXPENSE'
+  })
   const [newNoteSetting, setNewNoteSetting] = useState('')
   const [newNoteDate, setNewNoteDate] = useState(getLocalDateInputValue)
   const [newNoteValue, setNewNoteValue] = useState('0')
@@ -3071,7 +3081,7 @@ function FinanceApp() {
     return explicitValue !== undefined ? ['true', '1', 'yes', 'da', 'on'].includes(explicitValue) : entry.boEnabled
   })
   const menuContainerRef = useRef<HTMLDivElement | null>(null)
-  const [historyShow, setHistoryShow] = useState<'INCOME' | 'EXPENSE' | 'ACCOUNTS'| 'PARTNER_ACCOUNTS'>('EXPENSE')
+  const [historyShow, setHistoryShow] = useState<'INCOME' | 'EXPENSE' | 'ACCOUNTS'| 'PARTNER_ACCOUNTS' | 'ASSETS'>('EXPENSE')
   const [historyCategory, setHistoryCategory] = useState(HISTORY_TOTAL)
   const [historyPeriodType, setHistoryPeriodType] = useState<'monthly' | 'yearly'>('monthly')
   const [historyItems, setHistoryItems] = useState<Record<string, unknown>[]>([])
@@ -3108,13 +3118,25 @@ function FinanceApp() {
       const [year, month, day] = value.split('-').map(Number)
       return String(endOfDay ? new Date(year, month - 1, day, 23, 59, 59).getTime() : new Date(year, month - 1, day).getTime())
     }
+    const getSettingId = (menuKey: keyof InspectedDbInfo['settingsMenu'], name: string) => {
+      const entry = settingsMenuValues[menuKey].find((item) => item.name === name)
+      return entry?.id !== undefined && Number.isSafeInteger(entry.id) ? String(entry.id) : ''
+    }
+    const sourceId = historyCategory !== HISTORY_ALL ? getSettingId('accounts', historyCategory) : ''
+    const destinationId = historyCategory !== HISTORY_TOTAL ? getSettingId(
+      historyShow === 'INCOME' ? 'incomes' : historyShow === 'PARTNER_ACCOUNTS' ? 'partner_accounts' : historyShow === 'ASSETS' ? 'fix' : 'categories',
+      historyCategory,
+    ) : ''
+
     const filters: Record<string, string | string[]> = historyShow === 'ACCOUNTS'
-      ? historyCategory === HISTORY_ALL ? { trType: ['INCOME', 'EXPENSE', 'LEND', 'LOAN'] } : { trSource: historyCategory }
+      ? historyCategory === HISTORY_ALL ? { trType: ['INCOME', 'EXPENSE', 'LEND', 'LOAN'] } : (sourceId ? { trSource_id: sourceId } : { trSource: historyCategory })
       : historyShow === 'PARTNER_ACCOUNTS'
-        ? (historyCategory === HISTORY_TOTAL ? { trType: ['LEND', 'LOAN'], internalNote: '0' } : { trDestination: historyCategory, internalNote: '0' })
-        : historyCategory === HISTORY_TOTAL
-          ? { trType: historyShow }
-          : { trDestination: historyCategory, trType: historyShow }
+        ? (historyCategory === HISTORY_TOTAL ? { trType: ['LEND', 'LOAN'], internalNote: '0' } : (destinationId ? { trDestination_id: destinationId, internalNote: '0' } : { trDestination: historyCategory, internalNote: '0' }))
+        : historyShow === 'ASSETS'
+          ? (historyCategory === HISTORY_TOTAL ? { boAssetFlag: '1' } : (destinationId ? { trEvent_id: destinationId, boAssetFlag: '1' } : { trDestination: historyCategory, boAssetFlag: '1' }))
+          : historyCategory === HISTORY_TOTAL
+            ? { trType: historyShow }
+            : (destinationId ? { trDestination_id: destinationId, trType: historyShow } : { trDestination: historyCategory, trType: historyShow })
     const sumBy = historyShow === 'ACCOUNTS'
       ? ['trValueBase', 'trValueRef']
       : ['trValueBase_Dest', 'trValueRef_Dest']
@@ -3430,20 +3452,40 @@ function FinanceApp() {
       // Expense-like types: destination positive, source negative. Income-like: the opposite.
       const destSign = ['INCOME', 'RECEIVED_FROM', 'LOAN', 'BUDGET_INCOME'].includes(noteType.value) ? -1 : 1
       const srcSign = -destSign
+      const sourceAccountEntry = settingsMenuValues.accounts.find((entry) => entry.name === newNoteAccount)
+      const destinationSettings = settingsMenuValues[noteType.settingsKey]
+      const destinationSettingEntry = destinationSettings.find((entry) =>
+        isMeter ? String(entry.id) === newNoteSetting : entry.name === newNoteSetting,
+      )
+      const eventEntry = settingsMenuValues.events.find((entry) => entry.name === newNoteEvent)
+      if (!destinationSettingEntry?.id || !Number.isSafeInteger(destinationSettingEntry.id)) {
+        return fail('Setarea selectata pentru destinatie nu are un ID valid. Reincarca setarile si incearca din nou.')
+      }
+      if (!isBudget && (!sourceAccountEntry?.id || !Number.isSafeInteger(sourceAccountEntry.id))) {
+        return fail('Contul selectat nu are un ID valid. Reincarca setarile si incearca din nou.')
+      }
+      if (newNoteEvent && (!eventEntry?.id || !Number.isSafeInteger(eventEntry.id))) {
+        return fail('Evenimentul selectat nu are un ID valid. Reincarca setarile si incearca din nou.')
+      }
+
       const fields: Record<string, string> = {
         trDate: String(dateMs),
         trType: isBudget ? 'BUDGET' : noteType.value,
         trDescription: newNoteDescription,
         trEvent: newNoteEvent || 'No event',
+        trEvent_id: eventEntry?.id ? String(eventEntry.id) : '',
         trOwner: 'own',
-        boRemindMe: '0',
+          boRemindMe: '0',
+        boAssetFlag: '0',
         internalNote: '0',
         trDestination: newNoteSetting,
+        trDestination_id: String(destinationSettingEntry.id),
         trValue_Dest: num(Math.abs(value1), destSign),
         trValueBase_Dest: num(dest[0], destSign),
         trValueRef_Dest: num(dest[1], destSign),
         trCurrency_Dest: effectiveNoteCurrency,
         trSource: isBudget ? 'Not applicable' : newNoteAccount,
+        trSource_id: !isBudget && sourceAccountEntry?.id ? String(sourceAccountEntry.id) : '',
         trValue: num(isBudget ? Math.abs(value1) : Math.abs(value2!), srcSign),
         trValueBase: num(isBudget ? dest[0] : source[0], srcSign),
         trValueRef: num(isBudget ? dest[1] : source[1], srcSign),
@@ -4502,7 +4544,12 @@ function FinanceApp() {
       return
     }
     setTransactionsPeriodMode(mode)
-    applyTransactionsPeriodRange(transactionsPeriodCursor, mode)
+    const baseDate = mode === 'day' ? new Date() : (() => {
+      const [y, m, d] = fromDateInput.split('-').map(Number)
+      return y && m ? new Date(y, m - 1, d || 1) : new Date()
+    })()
+    const cursor = { year: baseDate.getFullYear(), month: baseDate.getMonth(), day: baseDate.getDate() }
+    applyTransactionsPeriodRange(cursor, mode)
   }
 
   const shiftTransactionsPeriod = (delta: number) => {
@@ -5181,7 +5228,7 @@ function FinanceApp() {
                   aria-label='Show'
                   value={historyShow}
                   onChange={(event) => {
-                    const show = event.target.value as 'INCOME' | 'EXPENSE' | 'ACCOUNTS'| 'PARTNER_ACCOUNTS'
+                    const show = event.target.value as 'INCOME' | 'EXPENSE' | 'ACCOUNTS'| 'PARTNER_ACCOUNTS' | 'ASSETS'
                     setHistoryShow(show)
                     setHistoryCategory(show === 'ACCOUNTS' ? HISTORY_ALL : HISTORY_TOTAL)
                   }}
@@ -5191,6 +5238,7 @@ function FinanceApp() {
                   <option value='EXPENSE'>Expense</option>
                   <option value='ACCOUNTS'>Accounts</option>
                     <option value='PARTNER_ACCOUNTS'>PartnerAccounts</option>
+                    <option value='ASSETS'>Assets</option>
                 </select>
               </label>
               <label style={{ display: 'grid', gap: '6px' }}>
@@ -5211,6 +5259,8 @@ function FinanceApp() {
                       ? settingsMenuValues.accounts.filter((entry) => historyShowDisabled || entry.boEnabled).filter((entry) => entry.name)
                       : historyShow === 'PARTNER_ACCOUNTS'
                       ? settingsMenuValues.partner_accounts.filter((entry) => historyShowDisabled || entry.boEnabled).filter((entry) => entry.name)
+                      : historyShow === 'ASSETS'
+                      ? settingsMenuValues.fix.filter((entry) => historyShowDisabled || entry.boEnabled).filter((entry) => entry.name)
                       : settingsMenuValues.categories.filter((entry) => historyShowDisabled || entry.boEnabled).filter((entry) => entry.name)).map((entry) => (
                     <option key={entry.id ?? entry.name} value={entry.name}>{entry.name}</option>
                   ))}
@@ -5295,7 +5345,7 @@ function FinanceApp() {
                 show={historyShow}
                 onBarClick={(from, to) => {
                   const isAccounts = historyShow === 'ACCOUNTS'
-                  const transactionType = historyShow === 'PARTNER_ACCOUNTS' ? 'all' : isAccounts ? 'all' : historyShow
+                  const transactionType = historyShow === 'PARTNER_ACCOUNTS' || historyShow === 'ASSETS' ? 'all' : isAccounts ? 'all' : historyShow
                   void openTransactionsFromExpenses(
                     transactionType,
                     isAccounts || historyCategory === HISTORY_TOTAL ? 'all' : historyCategory,
@@ -5605,6 +5655,63 @@ function FinanceApp() {
         )}
         {activeMenu === 'dashboard' && (
           <div style={{ display: 'grid', gap: '24px' }}>
+            <div className='monthly-widget' style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <strong>Quick Shortcuts</strong>
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <a
+                  href='newnote?type=income'
+                  onClick={(e) => {
+                    e.preventDefault()
+                    window.history.pushState({}, '', 'newnote?type=income')
+                    resetNoteForm()
+                    setNewNoteType('INCOME')
+                    setActiveMenu('new-note')
+                  }}
+                  style={{ padding: '8px 14px', borderRadius: '6px', background: '#9bd6a9', color: '#111', textDecoration: 'none', fontWeight: 600, fontSize: '13px' }}
+                >
+                  New Income
+                </a>
+                <a
+                  href='newnote?type=expense'
+                  onClick={(e) => {
+                    e.preventDefault()
+                    window.history.pushState({}, '', 'newnote?type=expense')
+                    resetNoteForm()
+                    setNewNoteType('EXPENSE')
+                    setActiveMenu('new-note')
+                  }}
+                  style={{ padding: '8px 14px', borderRadius: '6px', background: '#f3a5a5', color: '#111', textDecoration: 'none', fontWeight: 600, fontSize: '13px' }}
+                >
+                  New Expense
+                </a>
+                <a
+                  href='newnote?type=budget_expense'
+                  onClick={(e) => {
+                    e.preventDefault()
+                    window.history.pushState({}, '', 'newnote?type=budget_expense')
+                    resetNoteForm()
+                    setNewNoteType('BUDGET_EXPENSE')
+                    setActiveMenu('new-note')
+                  }}
+                  style={{ padding: '8px 14px', borderRadius: '6px', background: '#a3c4f2', color: '#111', textDecoration: 'none', fontWeight: 600, fontSize: '13px' }}
+                >
+                  New Budget Expense
+                </a>
+                <a
+                  href='newnote?type=budget_income'
+                  onClick={(e) => {
+                    e.preventDefault()
+                    window.history.pushState({}, '', 'newnote?type=budget_income')
+                    resetNoteForm()
+                    setNewNoteType('BUDGET_INCOME')
+                    setActiveMenu('new-note')
+                  }}
+                  style={{ padding: '8px 14px', borderRadius: '6px', background: '#9bd6a9', color: '#111', textDecoration: 'none', fontWeight: 600, fontSize: '13px' }}
+                >
+                  New Budget Income
+                </a>
+              </div>
+            </div>
             <PeriodTotalsWidget title='Monthly' unit='month' isRemote={isRemoteSource} includeAssetExpenses={dashboardIncludeAssetExpenses} currencies={currencies} />
             <PeriodTotalsWidget title='Yearly' unit='year' isRemote={isRemoteSource} includeAssetExpenses={dashboardIncludeAssetExpenses} currencies={currencies} />
             <AccountsWidget

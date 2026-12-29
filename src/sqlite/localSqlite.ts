@@ -8,6 +8,7 @@ export type LocalSqliteInfo = {
   tableNames: string[]
   latestTransactions: TransactionsPreview | null
   settingsMenu: SettingsMenuValues
+  settingsError?: string
 }
 
 export type SettingsMenuEntry = {
