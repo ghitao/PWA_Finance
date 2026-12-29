@@ -6,10 +6,12 @@ let server
 let parseAmount
 let serializeAmount
 let formatAmountInput
+let noteDestinationSign
+let noteTransactionAmounts
 
 before(async () => {
   server = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, ws: false }, appType: 'custom' })
-  ;({ parseAmount, serializeAmount, formatAmountInput } = await server.ssrLoadModule('/src/amount.ts'))
+  ;({ parseAmount, serializeAmount, formatAmountInput, noteDestinationSign, noteTransactionAmounts } = await server.ssrLoadModule('/src/amount.ts'))
 })
 
 after(async () => { await server?.close() })
@@ -42,6 +44,26 @@ test('serializes calculated values without rounding to two decimal places', () =
   assert.equal(serializeAmount(5 / 3), String(5 / 3))
   assert.throws(() => serializeAmount(Infinity))
   assert.throws(() => serializeAmount(NaN))
+})
+
+test('preserves the input sign when saving and reopening transaction amounts', () => {
+  for (const [type, destinationSign] of [
+    ['EXPENSE', 1], ['LEND', 1], ['BUDGET_EXPENSE', 1], ['BUDGET_INCOME', 1],
+    ['ASSET_ADJ', 1], ['GIVEN_TO', 1], ['INCOME', -1], ['LOAN', -1], ['RECEIVED_FROM', -1],
+  ]) {
+    for (const input of [100, -100]) {
+      const source = input * 2
+      const fields = noteTransactionAmounts(type, input, source, input * 3, input * 4, source * 3, source * 4)
+      assert.equal(Number(fields.trValue_Dest), input * destinationSign, type)
+      assert.equal(Number(fields.trValue), source * -destinationSign, type)
+      assert.equal(Number(fields.trValueBase_Dest), input * 3 * destinationSign, type)
+      assert.equal(Number(fields.trValueRef_Dest), input * 4 * destinationSign, type)
+      assert.equal(Number(fields.trValueBase), source * 3 * -destinationSign, type)
+      assert.equal(Number(fields.trValueRef), source * 4 * -destinationSign, type)
+      assert.equal(Number(fields.trValue_Dest) * noteDestinationSign(type), input, type)
+      assert.equal(Number(fields.trValue) * -noteDestinationSign(type), source, type)
+    }
+  }
 })
 
 test('formats display to two decimals without modifying the original value', () => {

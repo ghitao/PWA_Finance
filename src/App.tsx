@@ -1,6 +1,6 @@
 import { type ChangeEvent, type FormEvent, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
-import { formatAmountInput, parseAmount, serializeAmount } from './amount'
+import { formatAmountInput, noteDestinationSign, noteTransactionAmounts, parseAmount, serializeAmount } from './amount'
 import { getLatestLocalCurrencyRows, getLocalBudgetDestinationTotals, getLocalCurrencyRate, getLocalExpenseDestinationTotals, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
 import { currencyDateTimestamp } from './sqlite/currencyDate'
 import type { LatestCurrencyRow } from './sqlite/currencyRows'
@@ -58,7 +58,7 @@ const MENU_TITLES: Record<MenuItem, string> = {
   expenses: 'Expenses',
   budget: 'Budget',
   meters: 'Meters',
-  assets: 'Assets',
+  assets: 'Wealth',
   setari: 'Settings',
   comenzi: 'Commands',
   'fixer-log': 'Currency Log',
@@ -3212,16 +3212,15 @@ function FinanceApp() {
   const isMeterIndex = newNoteType === 'METER_INDEX'
   const newNoteSettingOptions = selectedNewNoteType
     ? settingsMenuValues[selectedNewNoteType.settingsKey as NewNoteSettingsKey].filter((entry) =>
-      entry.boEnabled && entry.name && (!isMeterIndex || (entry.id !== undefined && Number.isSafeInteger(entry.id) && entry.id > 0)),
+      entry.boEnabled && entry.name && entry.id !== undefined && Number.isSafeInteger(entry.id) && entry.id > 0,
     )
     : []
-  const selectedNewNoteSetting = isMeterIndex
-    ? newNoteSettingOptions.find((entry) => String(entry.id) === newNoteSetting) ??
-      newNoteSettingOptions.find((entry) => entry.name === newNoteSetting)
-    : newNoteSettingOptions.find((entry) => entry.name === newNoteSetting)
-  const newNoteAccountOptions = settingsMenuValues.accounts.filter((entry) => entry.boEnabled && entry.name)
-  const newNoteEventOptions = settingsMenuValues.events.filter((entry) => entry.boEnabled && entry.name)
-  const selectedNewNoteAccount = newNoteAccountOptions.find((entry) => entry.name === newNoteAccount)
+  const selectedNewNoteSetting = selectedNewNoteType
+    ? settingsMenuValues[selectedNewNoteType.settingsKey as NewNoteSettingsKey].find((entry) => String(entry.id) === newNoteSetting)
+    : undefined
+  const newNoteAccountOptions = settingsMenuValues.accounts.filter((entry) => entry.boEnabled && entry.name && entry.id !== undefined && Number.isSafeInteger(entry.id) && entry.id > 0)
+  const newNoteEventOptions = settingsMenuValues.events.filter((entry) => entry.boEnabled && entry.name && entry.id !== undefined && Number.isSafeInteger(entry.id) && entry.id > 0)
+  const selectedNewNoteAccount = settingsMenuValues.accounts.find((entry) => String(entry.id) === newNoteAccount)
   const usesSettingCurrency = selectedNewNoteType
     ? ['accounts', 'partner_accounts', 'incomes', 'meters'].includes(selectedNewNoteType.settingsKey)
     : false
@@ -3549,7 +3548,6 @@ function FinanceApp() {
       const index = getColumnIndex(transactionsColumns, name)
       return index >= 0 ? raw[index] ?? '' : ''
     }
-    const abs = (name: string) => String(Math.abs(Number(get(name).replace(',', '.'))) || 0)
     const id = Number(get('id'))
     const storedType = get('trType')
     const storedSubType = get('trSubType').trim().toUpperCase()
@@ -3561,23 +3559,32 @@ function FinanceApp() {
     if (!type) return setTransactionActionError(`Tipul "${get('trType')}" nu este suportat.`)
     if (mode === 'edit' && type.value === 'ASSET_ADJ') return setTransactionActionError('ASSET_ADJ nu este inca suportat la Edit.')
     if (mode === 'edit' && type.value === 'METER_INDEX') return setTransactionActionError('Citirile vechi din transactions nu pot fi editate ca meter readings.')
+    const destinationSign = noteDestinationSign(type.value)
+    const inputAmount = (name: string, sign: number) => serializeAmount(parseAmount(get(name)) ?? 0, sign)
     const parsedDate = parseDateValue(get('trDate'))
     const date = parsedDate ? new Date(parsedDate.getTime() - parsedDate.getTimezoneOffset() * 60_000).toISOString().slice(0, 10) : getLocalDateInputValue()
     const isBudget = isBudgetNoteType(type.value)
+    const destinationMenu = settingsMenuValues[type.settingsKey as NewNoteSettingsKey]
+    const findSettingId = (entries: SettingsMenuEntry[], idField: string, nameField: string) => {
+      const storedId = get(idField).trim()
+      if (storedId) return storedId
+      const legacyName = get(nameField).trim()
+      return String(entries.find((entry) => entry.name === legacyName)?.id ?? '')
+    }
     skipAutoConvertRef.current = true
     accountValueEditRef.current = 0
     setConversionError('')
     setNoteMessage(null)
     setNewNoteType(type.value)
-    setNewNoteSetting(get('trDestination'))
+    setNewNoteSetting(findSettingId(destinationMenu, 'trDestination_id', 'trDestination'))
     setNewNoteDate(date)
-    setNewNoteValue(abs('trValue_Dest'))
+    setNewNoteValue(inputAmount('trValue_Dest', destinationSign))
     setNewNoteCurrency(type.value === 'METER_INDEX' ? get('trCurrency_Dest').trim() : get('trCurrency_Dest').trim().toUpperCase())
-    setNewNoteAccount(isBudget ? '' : get('trSource'))
-    setNewNoteAccountValue(isBudget ? '0' : abs('trValue'))
+    setNewNoteAccount(isBudget ? '' : findSettingId(settingsMenuValues.accounts, 'trSource_id', 'trSource'))
+    setNewNoteAccountValue(isBudget ? '0' : inputAmount('trValue', -destinationSign))
     setNewNoteAccountCurrency(isBudget ? '' : get('trCurrency').trim().toUpperCase())
     setNewNoteDescription(get('trDescription'))
-    setNewNoteEvent(get('trEvent') === 'No event' ? '' : get('trEvent'))
+    setNewNoteEvent(findSettingId(settingsMenuValues.events, 'trEvent_id', 'trEvent'))
     setEditingTransactionId(mode === 'edit' ? id : null)
     setActiveMenu('new-note')
   }
@@ -3670,24 +3677,18 @@ function FinanceApp() {
         setNoteMessage({ kind: 'ok', text: 'Citirea meterului a fost salvata.' })
         return
       }
-      const num = serializeAmount
       const currentDate = getLocalDateInputValue()
       const rateDate = isBudget && newNoteDate > currentDate ? currentDate : newNoteDate
       const convert = async (amount: number, currency: string, target: string) =>
         amount * (await currencyMultiplier(cache, 'remote', generation, currency, target, rateDate, fixerKey, transactionCurrencies)).multiplier
       const [dest, source] = await Promise.all([
-        Promise.all([convert(Math.abs(value1), effectiveNoteCurrency, baseCode), convert(Math.abs(value1), effectiveNoteCurrency, refCode)]),
-        Promise.all([convert(Math.abs(value2!), currency2, baseCode), convert(Math.abs(value2!), currency2, refCode)]),
+        Promise.all([convert(value1, effectiveNoteCurrency, baseCode), convert(value1, effectiveNoteCurrency, refCode)]),
+        Promise.all([convert(value2!, currency2, baseCode), convert(value2!, currency2, refCode)]),
       ])
-      // Expense-like types: destination positive, source negative. Income-like: the opposite.
-      const destSign = ['INCOME', 'RECEIVED_FROM', 'LOAN', 'BUDGET_INCOME'].includes(noteType.value) ? -1 : 1
-      const srcSign = -destSign
-      const sourceAccountEntry = settingsMenuValues.accounts.find((entry) => entry.name === newNoteAccount)
+      const sourceAccountEntry = settingsMenuValues.accounts.find((entry) => String(entry.id) === newNoteAccount)
       const destinationSettings = settingsMenuValues[noteType.settingsKey]
-      const destinationSettingEntry = destinationSettings.find((entry) =>
-        isMeter ? String(entry.id) === newNoteSetting : entry.name === newNoteSetting,
-      )
-      const eventEntry = settingsMenuValues.events.find((entry) => entry.name === newNoteEvent)
+      const destinationSettingEntry = destinationSettings.find((entry) => String(entry.id) === newNoteSetting)
+      const eventEntry = settingsMenuValues.events.find((entry) => String(entry.id) === newNoteEvent)
       if (!destinationSettingEntry?.id || !Number.isSafeInteger(destinationSettingEntry.id)) {
         return fail('Setarea selectata pentru destinatie nu are un ID valid. Reincarca setarile si incearca din nou.')
       }
@@ -3702,23 +3703,16 @@ function FinanceApp() {
         trDate: String(dateMs),
         trType: isBudget ? 'BUDGET' : noteType.value,
         trDescription: newNoteDescription,
-        trEvent: newNoteEvent || 'No event',
         trEvent_id: eventEntry?.id ? String(eventEntry.id) : '',
         trOwner: 'own',
           boRemindMe: '0',
         boAssetFlag: '0',
         internalNote: '0',
-        trDestination: newNoteSetting,
         trDestination_id: String(destinationSettingEntry.id),
-        trValue_Dest: num(Math.abs(value1), destSign),
-        trValueBase_Dest: num(dest[0], destSign),
-        trValueRef_Dest: num(dest[1], destSign),
+        ...noteTransactionAmounts(noteType.value, value1, isBudget ? value1 : value2!,
+          dest[0], dest[1], isBudget ? dest[0] : source[0], isBudget ? dest[1] : source[1]),
         trCurrency_Dest: effectiveNoteCurrency,
-        trSource: isBudget ? 'Not applicable' : newNoteAccount,
         trSource_id: !isBudget && sourceAccountEntry?.id ? String(sourceAccountEntry.id) : '',
-        trValue: num(isBudget ? Math.abs(value1) : Math.abs(value2!), srcSign),
-        trValueBase: num(isBudget ? dest[0] : source[0], srcSign),
-        trValueRef: num(isBudget ? dest[1] : source[1], srcSign),
         trCurrency: currency2,
       }
       if (isBudget) {
@@ -5666,9 +5660,7 @@ function FinanceApp() {
                     aria-label='Select an option'
                     value={newNoteSetting}
                     onChange={(event) => {
-                      const nextSetting = isMeterIndex
-                        ? newNoteSettingOptions.find((entry) => String(entry.id) === event.target.value)
-                        : newNoteSettingOptions.find((entry) => entry.name === event.target.value)
+                      const nextSetting = newNoteSettingOptions.find((entry) => String(entry.id) === event.target.value)
                       setNewNoteSetting(event.target.value)
                       if (usesSettingCurrency) {
                         setNewNoteCurrency(selectedNewNoteType?.settingsKey === 'meters'
@@ -5681,13 +5673,11 @@ function FinanceApp() {
                     <option value=''>
                       {newNoteSettingOptions.length > 0 ? 'Select...' : 'No enabled settings available'}
                     </option>
-                    {newNoteSetting && !newNoteSettingOptions.some((entry) => isMeterIndex
-                      ? String(entry.id) === newNoteSetting
-                      : entry.name === newNoteSetting) && (
+                    {newNoteSetting && !newNoteSettingOptions.some((entry) => String(entry.id) === newNoteSetting) && (
                       <option value={newNoteSetting} disabled>{selectedNewNoteSetting?.name ?? newNoteSetting}</option>
                     )}
                     {newNoteSettingOptions.map((entry) => (
-                      <option key={entry.id ?? entry.name} value={isMeterIndex ? String(entry.id) : entry.name}>{entry.name}</option>
+                      <option key={entry.id} value={String(entry.id)}>{entry.name}</option>
                     ))}
                   </select>
                 </label>
@@ -5754,7 +5744,7 @@ function FinanceApp() {
                         aria-label='My account'
                         value={newNoteAccount}
                         onChange={(event) => {
-                          const account = newNoteAccountOptions.find((entry) => entry.name === event.target.value)
+                          const account = newNoteAccountOptions.find((entry) => String(entry.id) === event.target.value)
                           setNewNoteAccount(event.target.value)
                           setNewNoteAccountCurrency(account?.currency.trim().toUpperCase() ?? '')
                         }}
@@ -5763,11 +5753,11 @@ function FinanceApp() {
                         <option value=''>
                           {newNoteAccountOptions.length > 0 ? 'Select...' : 'No enabled accounts available'}
                         </option>
-                        {newNoteAccount && !newNoteAccountOptions.some((entry) => entry.name === newNoteAccount) && (
-                          <option value={newNoteAccount} disabled>{newNoteAccount}</option>
+                        {newNoteAccount && !newNoteAccountOptions.some((entry) => String(entry.id) === newNoteAccount) && (
+                          <option value={newNoteAccount} disabled>{selectedNewNoteAccount?.name ?? newNoteAccount}</option>
                         )}
                         {newNoteAccountOptions.map((entry) => (
-                          <option key={entry.id ?? entry.name} value={entry.name}>{entry.name}</option>
+                          <option key={entry.id} value={String(entry.id)}>{entry.name}</option>
                         ))}
                       </select>
                     </label>
@@ -5855,11 +5845,11 @@ function FinanceApp() {
                       style={{ boxSizing: 'border-box', width: '100%', minHeight: '42px', padding: '8px 10px' }}
                     >
                       <option value=''>No event</option>
-                      {newNoteEvent && !newNoteEventOptions.some((entry) => entry.name === newNoteEvent) && (
-                        <option value={newNoteEvent} disabled>{newNoteEvent}</option>
+                      {newNoteEvent && !newNoteEventOptions.some((entry) => String(entry.id) === newNoteEvent) && (
+                        <option value={newNoteEvent} disabled>{settingsMenuValues.events.find((entry) => String(entry.id) === newNoteEvent)?.name ?? newNoteEvent}</option>
                       )}
                       {newNoteEventOptions.map((entry) => (
-                        <option key={entry.id ?? entry.name} value={entry.name}>{entry.name}</option>
+                        <option key={entry.id} value={String(entry.id)}>{entry.name}</option>
                       ))}
                     </select>
                   </>

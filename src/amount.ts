@@ -13,6 +13,24 @@ export function serializeAmount(value: number, sign = 1): string {
   return String(signed === 0 ? 0 : signed)
 }
 
+/** Destination sign for a user-entered amount; the source uses the opposite sign. */
+export function noteDestinationSign(type: string): 1 | -1 {
+  return ['INCOME', 'LOAN', 'RECEIVED_FROM'].includes(type) ? -1 : 1
+}
+
+export function noteTransactionAmounts(type: string, destination: number, source: number,
+  destinationBase: number, destinationRef: number, sourceBase: number, sourceRef: number) {
+  const sign = noteDestinationSign(type)
+  return {
+    trValue_Dest: serializeAmount(destination, sign),
+    trValueBase_Dest: serializeAmount(destinationBase, sign),
+    trValueRef_Dest: serializeAmount(destinationRef, sign),
+    trValue: serializeAmount(source, -sign),
+    trValueBase: serializeAmount(sourceBase, -sign),
+    trValueRef: serializeAmount(sourceRef, -sign),
+  }
+}
+
 const INPUT_AMOUNT_FORMATTER = new Intl.NumberFormat('ro-RO', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
