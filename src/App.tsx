@@ -2,6 +2,9 @@ import { type ChangeEvent, type FormEvent, useEffect, useEffectEvent, useRef, us
 import { createPortal } from 'react-dom'
 import { formatAmountInput, noteDestinationSign, noteTransactionAmounts, parseAmount, serializeAmount } from './amount'
 import { formNoteType, storedNoteType } from './noteTypes'
+import { unchangedNoteConversion, storedConversionValues, type StoredNoteConversion } from './noteConversions'
+import { loadWealth, partnerWealthLabel, showWealthDetail, wealthTotals, type WealthData, type WealthGroup } from './wealth'
+import { ISO_CURRENCY_CODES } from './isoCurrencies'
 import { getLatestLocalCurrencyRows, getLocalBudgetDestinationTotals, getLocalCurrencyRate, getLocalExpenseDestinationTotals, inspectLocalSqlite, type CurrencyRate, type InspectLocalSqliteOptions } from './sqlite/localSqlite'
 import { currencyDateTimestamp } from './sqlite/currencyDate'
 import type { LatestCurrencyRow } from './sqlite/currencyRows'
@@ -148,6 +151,7 @@ const SETTINGS_SUBMENUS: Array<{ key: SettingsSubmenuKey; label: string }> = [
 const SETTINGS_SUBTYPE_OPTIONS: Partial<Record<SettingsSubmenuKey, string[]>> = {
   accounts: ['cash', 'credit', 'debit', 'deposit'],
   incomes: ['active', 'passive'],
+  currencies: ['ISO_CURRENCY', 'OWN'],
   meters: ['apa', 'gas', 'electricity', 'distance', 'Tarif de baza zilnic'],
 }
 const METER_CURRENCY_BY_SUBTYPE: Record<string, string> = {
@@ -459,7 +463,7 @@ async function currencyMultiplier(cache: RateCache, source: RateSource, generati
   }
 }
 
-function CurrencyConversionPreview({ amount, currency, base, reference, source, cache, generation, generationRef, day, fixerKey, transactionCurrencies, ready, showRates = false }: {
+function CurrencyConversionPreview({ amount, currency, base, reference, source, cache, generation, generationRef, day, fixerKey, transactionCurrencies, ready, showRates = false, storedValues }: {
   amount: string
   currency: string
   base: string
@@ -473,6 +477,7 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
   transactionCurrencies: string
   ready: boolean
   showRates?: boolean
+  storedValues?: { base: number; ref: number }
 }) {
   const [retry, setRetry] = useState(0)
   const [result, setResult] = useState<{
@@ -485,7 +490,7 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
   useEffect(() => {
     let cancelled = false
     const targets = [...new Set([base, reference].filter((code) => code && code !== currency))]
-    if (!ready || !currency || !day || parsedAmount === null || parsedAmount === 0 || targets.length === 0) return
+    if (storedValues || !ready || !currency || !day || parsedAmount === null || parsedAmount === 0 || targets.length === 0) return
     void Promise.all(targets.map(async (target) => {
       try {
         const conversion = await currencyMultiplier(cache.current, source, generation, currency, target, day, fixerKey, transactionCurrencies)
@@ -499,8 +504,13 @@ function CurrencyConversionPreview({ amount, currency, base, reference, source, 
       }
     })
     return () => { cancelled = true }
-  }, [currency, base, reference, source, cache, generation, generationRef, day, fixerKey, transactionCurrencies, ready, parsedAmount, retry])
+  }, [currency, base, reference, source, cache, generation, generationRef, day, fixerKey, transactionCurrencies, ready, parsedAmount, retry, storedValues])
 
+  if (storedValues) return (
+    <div role='status' style={{ fontSize: '12px', color: '#6b7280', textAlign: 'left', marginTop: '-10px' }}>
+      {TRANSACTION_AMOUNT_FORMATTER.format(storedValues.base)} {base} / {TRANSACTION_AMOUNT_FORMATTER.format(storedValues.ref)} {reference}
+    </div>
+  )
   if (!ready || !currency || !day || parsedAmount === null || parsedAmount === 0 || targets.length === 0) return null
   const current = result?.currency === currency && result.base === base && result.reference === reference &&
     result.source === source && result.generation === generation && result.day === day ? result : null
@@ -1657,31 +1667,53 @@ function treemapColor(name: string): string {
   return `hsl(${(hash * 137) % 360} 55% 42%)`
 }
 
-function AssetsWidget({ isRemote, assets, currencies }: { isRemote: boolean; assets: Array<{ id?: number; name: string; currency: string; subType: string }>; currencies: CurrencyLabels }) {
-  const [rows, setRows] = useState<Record<string, unknown>[]>([])
+function AssetsWidget({ isRemote, accounts, assets, partners, currencies, generation, fixerKey }: {
+  isRemote: boolean
+  accounts: SettingsMenuEntry[]
+  assets: SettingsMenuEntry[]
+  partners: SettingsMenuEntry[]
+  currencies: CurrencyLabels
+  generation: number
+  fixerKey: string
+}) {
+  const [data, setData] = useState<WealthData | null>(null)
   const [error, setError] = useState('')
   const [isLoading, setIsLoading] = useState(false)
   const [currency, setCurrency] = useState<'base' | 'reference'>('reference')
-  const isExpanded = true
   const [viewMode, setViewMode] = useState<'bars' | 'map'>('bars')
-  const [assetFilter, setAssetFilter] = useState<'all' | 'fix' | 'financial'>('all')
+  const [selectedGroup, setSelectedGroup] = useState<WealthGroup | null>(null)
   const [isFiltersCollapsed, setIsFiltersCollapsed] = useState(true)
+  const [euroRate, setEuroRate] = useState<{ code: string; generation: number; eurosPerRef: number | null } | null>(null)
+  const refCode = currencies.ref.trim().toUpperCase()
+  const baseIsEuro = refCode !== 'EUR' && currencies.base.trim().toUpperCase() === 'EUR'
   useEffect(() => {
-    if (!isExpanded || !isRemote) {
-      setRows([])
+    if (!isRemote || !data || !selectedGroup || selectedGroup === 'assets' || refCode === 'EUR' || baseIsEuro || !refCode) return
+    let cancelled = false
+    getRemoteCurrencyRate(refCode, getLocalDateInputValue(), fixerKey).then((rate) => {
+      if (!cancelled) setEuroRate({ code: refCode, generation, eurosPerRef: rate.referenceCurrency.toUpperCase() === 'EUR' && Number.isFinite(rate.value) && rate.value > 0 ? 1 / rate.value : null })
+    }).catch(() => {
+      if (!cancelled) setEuroRate({ code: refCode, generation, eurosPerRef: null })
+    })
+    return () => { cancelled = true }
+  }, [isRemote, data, selectedGroup, refCode, baseIsEuro, generation, fixerKey])
+  useEffect(() => {
+    if (!isRemote) {
+      setData(null)
+      setIsLoading(false)
       return
     }
     let cancelled = false
     setIsLoading(true)
+    setData(null)
     setError('')
-    getItemsPage({ table: 'transactions', filters: { boAssetFlag: '1' }, groupBy: 'trEvent_id', sumBy: ['trValue_Dest', 'trValueBase_Dest', 'trValueRef_Dest'] })
+    loadWealth()
       .then((result) => {
         if (cancelled) return
-        setRows(result.rows)
+        setData(result)
       })
       .catch((requestError: unknown) => {
         if (!cancelled) {
-          setRows([])
+          setData(null)
           setError(toErrorMessage(requestError))
         }
       })
@@ -1691,36 +1723,35 @@ function AssetsWidget({ isRemote, assets, currencies }: { isRemote: boolean; ass
     return () => {
       cancelled = true
     }
-  }, [isExpanded, isRemote])
+  }, [isRemote, generation])
   const selected = (row: { base: number; ref: number }) => currency === 'base' ? row.base : row.ref
   const selectedCode = currency === 'base' ? currencies.base : currencies.ref
-  const byId = new Map(assets.filter((asset) => asset.id !== undefined).map((asset) => [String(asset.id), asset]))
-  const sortedRows = rows.map((row) => {
-    const id = String(row.trEvent_id ?? '')
-    const asset = byId.get(id)
+  const totals = data ? wealthTotals(data) : null
+  const labels: Record<WealthGroup, string> = { accounts: 'My Accounts', assets: 'My Assets', partners: partnerWealthLabel(totals ? selected(totals.partners) : 0) }
+  const eurosPerRef = refCode === 'EUR' ? 1 : euroRate?.code === refCode && euroRate.generation === generation ? euroRate.eurosPerRef : null
+  const euroFilterUnavailable = !baseIsEuro && eurosPerRef === null
+  const settings = selectedGroup === 'accounts' ? accounts : selectedGroup === 'assets' ? assets : partners
+  const byId = new Map(settings.filter((entry) => entry.id !== undefined).map((entry) => [String(entry.id), entry]))
+  const sortedRows = (selectedGroup && data ? data[selectedGroup].filter((row) => showWealthDetail(row, selectedGroup, eurosPerRef, baseIsEuro)) : []).map((row) => {
+    const entry = byId.get(row.id)
     return {
-      name: asset?.name || (id ? `Event ${id}` : 'Unknown'),
-      currency: asset?.currency ?? '',
-      subType: asset?.subType.trim().toLowerCase() ?? '',
-      value: Number(row.sum_trValue_Dest ?? row.trValue_Dest ?? 0) || 0,
-      base: Number(row.sum_trValueBase_Dest ?? row.trValueBase_Dest ?? 0) || 0,
-      ref: Number(row.sum_trValueRef_Dest ?? row.trValueRef_Dest ?? 0) || 0,
+      ...row,
+      name: entry?.name || (row.id ? `#${row.id}` : 'Unknown'),
     }
-  }).filter((row) => Math.abs(row.value) >= 5 && (assetFilter === 'all' || row.subType === assetFilter))
-    .sort((a, b) => selected(b) - selected(a))
+  }).sort((a, b) => selected(b) - selected(a))
   const maxValue = Math.max(1, ...sortedRows.map((row) => Math.abs(selected(row))))
-  // Map: assets with an absolute value below MAP_OTHERS_THRESHOLD (in the selected currency) are grouped into 'Altele'.
   const MAP_OTHERS_THRESHOLD = 1000
   const mapBig = sortedRows.filter((row) => Math.abs(selected(row)) >= MAP_OTHERS_THRESHOLD)
   const mapSmall = sortedRows.filter((row) => !mapBig.includes(row) && Math.abs(selected(row)) > 0)
-  const mapItems: Array<{ name: string; value: number; size: number; detail?: string }> = [
-    ...(mapSmall.length === 1 ? [...mapBig, mapSmall[0]] : mapBig).map((row) => ({ name: row.name, value: selected(row), size: Math.abs(selected(row)) })),
+  const mapItems: Array<{ key: string; name: string; value: number; size: number; detail?: string }> = [
+    ...(mapSmall.length === 1 ? [...mapBig, mapSmall[0]] : mapBig).map((row) => ({ key: `row:${row.id}`, name: row.name, value: selected(row), size: Math.abs(selected(row)) })),
     ...(mapSmall.length > 1
       ? [{
+          key: 'others',
           name: 'Under 1k',
-          value: mapSmall.reduce((sum, row) => sum + Math.abs(selected(row)), 0),
+          value: mapSmall.reduce((sum, row) => sum + selected(row), 0),
           size: mapSmall.reduce((sum, row) => sum + Math.abs(selected(row)), 0),
-          detail: mapSmall.map((row) => `: ${PERIOD_TOTAL_FORMATTER.format(selected(row))}`).join('\n'),
+          detail: mapSmall.map((row) => `${row.name}: ${PERIOD_TOTAL_FORMATTER.format(selected(row))} ${selectedCode}`).join('\n'),
         }]
       : []),
   ]
@@ -1754,35 +1785,38 @@ function AssetsWidget({ isRemote, assets, currencies }: { isRemote: boolean; ass
               <option value='base'>Base ({currencies.base})</option>
               <option value='reference'>Reference ({currencies.ref})</option>
             </select>
-            <label htmlFor='assets-type-filter'>Assets:</label>
-            <select
-              id='assets-type-filter'
-              value={assetFilter}
-              onChange={(event) => setAssetFilter(event.target.value as 'all' | 'fix' | 'financial')}
-              disabled={isLoading}
-              style={{ padding: '8px 10px', borderRadius: '6px', border: '1px solid #ccc' }}
-            >
-              <option value='all'>All</option>
-              <option value='fix'>Fix</option>
-              <option value='financial'>Financial</option>
-            </select>
           </div>
-        </div>        {!isRemote && <p className='monthly-widget__note'>Conecteaza-te la API (Comenzi) ca sa vezi assets.</p>}
+        </div>        {!isRemote && <p className='monthly-widget__note'>Conecteaza-te la API (Comenzi) ca sa vezi Wealth.</p>}
         {error && <p role='alert' className='monthly-widget__note monthly-widget__note--error'>{error}</p>}
       </section>
       {isRemote && (
+        <section className='monthly-widget' aria-label='Wealth summary'>
+          {isLoading && !data && <p className='monthly-widget__note' role='status'>Loading wealth...</p>}
+          {totals && (['accounts', 'assets', 'partners', 'net'] as const).map((group) => (
+              <button key={group} type='button' className='wealth-summary-row'
+                aria-pressed={group === 'net' ? selectedGroup === null : selectedGroup === group}
+                onClick={() => setSelectedGroup(group === 'net' ? null : group)}>
+                <span>{group === 'net' ? 'Net Wealth' : labels[group]}</span>
+                <strong>{PERIOD_TOTAL_FORMATTER.format(selected(totals[group]))} {selectedCode}</strong>
+              </button>
+            ))}
+        </section>
+      )}
+      {isRemote && selectedGroup && data && (
         <div className='monthly-widget'>
-      <div className='expenses-view-toggle' role='group' aria-label='Assets chart view'>
+      <strong>{labels[selectedGroup]}</strong>
+      <div className='expenses-view-toggle' role='group' aria-label={`${labels[selectedGroup]} chart view`}>
         <button type='button' aria-pressed={viewMode === 'bars'} onClick={() => setViewMode('bars')}>Bars</button>
         <button type='button' aria-pressed={viewMode === 'map'} onClick={() => setViewMode('map')}>Map</button>
       </div>
+          {selectedGroup !== 'assets' && euroFilterUnavailable && <p className='monthly-widget__note'>EUR rate unavailable or loading; small balances are not hidden.</p>}
           <div className={`monthly-widget__rows${isLoading ? ' monthly-widget__rows--loading' : ''}`}>
-            {isLoading && rows.length === 0 && <p className='monthly-widget__note' role='status'>Loading assets...</p>}
+            {sortedRows.length === 0 && <p className='monthly-widget__note'>No data.</p>}
             {viewMode === 'map' && (
               <div style={{ position: 'relative', width: '100%', aspectRatio: '100 / 60', background: '#fff' }}>
                 {squarifyTreemap(mapItems, 100, 60).map(({ item, x, y, w, h }) => (
                   <div
-                    key={item.name}
+                    key={item.key}
                     title={item.detail ?? `${item.name}: ${PERIOD_TOTAL_FORMATTER.format(item.value)} ${selectedCode}`}
                     style={{
                       position: 'absolute',
@@ -1792,7 +1826,7 @@ function AssetsWidget({ isRemote, assets, currencies }: { isRemote: boolean; ass
                       height: `${(h / 60) * 100}%`,
                       boxSizing: 'border-box',
                       border: '2px solid #fff',
-                      background: item.name === 'Altele' ? '#6b7280' : treemapColor(item.name),
+                      background: item.key === 'others' ? '#6b7280' : treemapColor(item.name),
                       color: '#fff',
                       padding: '4px 6px',
                       overflow: 'hidden',
@@ -1807,7 +1841,7 @@ function AssetsWidget({ isRemote, assets, currencies }: { isRemote: boolean; ass
                 ))}
               </div>
             )}            {viewMode === 'bars' && sortedRows.map((row) => (
-              <div key={row.name} className='monthly-row'>
+              <div key={row.id} className='monthly-row'>
                 <div className='monthly-row__label'>{row.name}</div>
                 <div className='monthly-bar'>
                   <div
@@ -1815,7 +1849,7 @@ function AssetsWidget({ isRemote, assets, currencies }: { isRemote: boolean; ass
                     style={{ width: `${(Math.abs(selected(row)) / maxValue) * 100}%` }}
                   />
                   <span className='monthly-bar__value'>
-                    {PERIOD_TOTAL_FORMATTER.format(row.value)} {row.currency} / {PERIOD_TOTAL_FORMATTER.format(selected(row))} {selectedCode}
+                    {PERIOD_TOTAL_FORMATTER.format(selected(row))} {selectedCode}
                   </span>
                 </div>
               </div>
@@ -3177,6 +3211,9 @@ function FinanceApp() {
   const rateCacheRef = useRef<RateCache>({ source: null, generation: -1, rates: new Map() })
   const [newNoteDescription, setNewNoteDescription] = useState('Pls enter description of note here !')
   const [newNoteEvent, setNewNoteEvent] = useState('')
+  const [storedNoteConversions, setStoredNoteConversions] = useState<{
+    destination: StoredNoteConversion; source: StoredNoteConversion
+  } | null>(null)
   const [isNoteSaving, setIsNoteSaving] = useState(false)
   const [editingTransactionId, setEditingTransactionId] = useState<number | null>(null)
   const skipAutoConvertRef = useRef(false)
@@ -3211,19 +3248,23 @@ function FinanceApp() {
   const [settingsMenuValues, setSettingsMenuValues] = useState<InspectedDbInfo['settingsMenu']>(EMPTY_SETTINGS_MENU)
   const selectedNewNoteType = NEW_NOTE_TYPES.find((type) => type.value === newNoteType)
   const isMeterIndex = newNoteType === 'METER_INDEX'
+  const isAssetAdjustment = newNoteType === 'ASSET_ADJ'
+  const noteSettings = isAssetAdjustment
+    ? [...settingsMenuValues.fix, ...settingsMenuValues.financial]
+    : selectedNewNoteType ? settingsMenuValues[selectedNewNoteType.settingsKey as NewNoteSettingsKey] : []
   const newNoteSettingOptions = selectedNewNoteType
-    ? settingsMenuValues[selectedNewNoteType.settingsKey as NewNoteSettingsKey].filter((entry) =>
+    ? noteSettings.filter((entry) =>
       entry.boEnabled && entry.name && entry.id !== undefined && Number.isSafeInteger(entry.id) && entry.id > 0,
     )
     : []
   const selectedNewNoteSetting = selectedNewNoteType
-    ? settingsMenuValues[selectedNewNoteType.settingsKey as NewNoteSettingsKey].find((entry) => String(entry.id) === newNoteSetting)
+    ? noteSettings.find((entry) => String(entry.id) === newNoteSetting)
     : undefined
   const newNoteAccountOptions = settingsMenuValues.accounts.filter((entry) => entry.boEnabled && entry.name && entry.id !== undefined && Number.isSafeInteger(entry.id) && entry.id > 0)
   const newNoteEventOptions = settingsMenuValues.events.filter((entry) => entry.boEnabled && entry.name && entry.id !== undefined && Number.isSafeInteger(entry.id) && entry.id > 0)
   const selectedNewNoteAccount = settingsMenuValues.accounts.find((entry) => String(entry.id) === newNoteAccount)
   const usesSettingCurrency = selectedNewNoteType
-    ? ['accounts', 'partner_accounts', 'incomes', 'meters'].includes(selectedNewNoteType.settingsKey)
+    ? ['accounts', 'partner_accounts', 'incomes', 'meters', 'fix'].includes(selectedNewNoteType.settingsKey)
     : false
   const associatedCurrency = usesSettingCurrency
     ? selectedNewNoteType?.settingsKey === 'meters'
@@ -3256,6 +3297,14 @@ function FinanceApp() {
   const [pendingSettingDelete, setPendingSettingDelete] = useState<{ id: number; name: string } | null>(null)
   const [settingsDeleteError, setSettingsDeleteError] = useState('')
   const [settingsEditDraft, setSettingsEditDraft] = useState({ name: '', description: '', type: 'accounts' as SettingsSubmenuKey, subType: '', currency: '' })
+  const settingsCurrencyOptions = ['currencies', 'basecurrency', 'referencecurrency'].includes(settingsEditDraft.type)
+    ? ISO_CURRENCY_CODES
+    : [...new Set([
+    ...settingsMenuValues.currencies,
+    ...settingsMenuValues.basecurrency,
+    ...settingsMenuValues.referencecurrency,
+  ]
+    .map((entry) => entry.currency.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b))
   const [settingsEditError, setSettingsEditError] = useState('')
   const settingsSavingRef = useRef(false)
   const dbGenerationRef = useRef(0)
@@ -3476,7 +3525,10 @@ function FinanceApp() {
     currencyLabel(settingsMenuValues.referencecurrency, ''),
   ].filter(Boolean))].join(',')
   const ratesReady = !isMeterIndex && Boolean(conversionDate && effectiveNoteCurrency && currencyLabel(settingsMenuValues.basecurrency, '') &&
-    currencyLabel(settingsMenuValues.referencecurrency, '') && (isBudget || newNoteAccountCurrency))
+    currencyLabel(settingsMenuValues.referencecurrency, '') && (isBudget || isAssetAdjustment || newNoteAccountCurrency))
+  const storedDestination = unchangedNoteConversion(storedNoteConversions?.destination, newNoteType, newNoteDate, newNoteValue)
+  const storedSource = unchangedNoteConversion(storedNoteConversions?.source, newNoteType, newNoteDate,
+    isBudget || isAssetAdjustment ? newNoteValue : newNoteAccountValue)
   useEffect(() => {
     let cancelled = false
     const generation = dbGenerationRef.current
@@ -3494,6 +3546,7 @@ function FinanceApp() {
       skipAutoConvertRef.current = false
       return
     }
+    if (storedDestination) return
 
     void Promise.resolve().then(async () => {
       if (!isCurrent()) return
@@ -3542,7 +3595,7 @@ function FinanceApp() {
       }
     })
     return () => { cancelled = true }
-  }, [activeMenu, newNoteType, newNoteSetting, newNoteAccount, newNoteValue, effectiveNoteCurrency, newNoteAccountCurrency, newNoteDate, fixerKey, transactionCurrencies, ratesReady, isRemoteSource, selectedDbFile, conversionRetry, dbGeneration, editingTransactionId])
+  }, [activeMenu, newNoteType, newNoteSetting, newNoteAccount, newNoteValue, effectiveNoteCurrency, newNoteAccountCurrency, newNoteDate, fixerKey, transactionCurrencies, ratesReady, isRemoteSource, selectedDbFile, conversionRetry, dbGeneration, editingTransactionId, storedDestination])
 
   const openTransactionNote = (raw: string[], mode: 'edit' | 'copy') => {
     const get = (name: string) => {
@@ -3559,14 +3612,25 @@ function FinanceApp() {
     setTransactionActionError('')
     if (mode === 'edit' && (!Number.isSafeInteger(id) || id <= 0)) return setTransactionActionError('Tranzactia nu are un ID valid.')
     if (!type) return setTransactionActionError(`Tipul "${get('trType')}" nu este suportat.`)
-    if (mode === 'edit' && type.value === 'ASSET_ADJ') return setTransactionActionError('ASSET_ADJ nu este inca suportat la Edit.')
     if (mode === 'edit' && type.value === 'METER_INDEX') return setTransactionActionError('Citirile vechi din transactions nu pot fi editate ca meter readings.')
     const destinationSign = noteDestinationSign(type.value)
     const inputAmount = (name: string, sign: number) => serializeAmount(parseAmount(get(name)) ?? 0, sign)
     const parsedDate = parseDateValue(get('trDate'))
     const date = parsedDate ? new Date(parsedDate.getTime() - parsedDate.getTimezoneOffset() * 60_000).toISOString().slice(0, 10) : getLocalDateInputValue()
     const isBudget = isBudgetNoteType(type.value)
-    const destinationMenu = settingsMenuValues[type.settingsKey as NewNoteSettingsKey]
+    const isAdjustment = type.value === 'ASSET_ADJ'
+    setStoredNoteConversions({
+      destination: {
+        type: type.value, date, amount: parseAmount(inputAmount('trValue_Dest', destinationSign)) ?? 0,
+        base: get('trValueBase_Dest'), ref: get('trValueRef_Dest'), sign: destinationSign,
+      },
+      source: {
+        type: type.value, date,
+        amount: parseAmount(inputAmount(isBudget || isAdjustment ? 'trValue_Dest' : 'trValue', isBudget || isAdjustment ? destinationSign : -destinationSign)) ?? 0,
+        base: get('trValueBase'), ref: get('trValueRef'), sign: -destinationSign,
+      },
+    })
+    const destinationMenu = isAdjustment ? [...settingsMenuValues.fix, ...settingsMenuValues.financial] : settingsMenuValues[type.settingsKey as NewNoteSettingsKey]
     const findSettingId = (entries: SettingsMenuEntry[], idField: string, nameField: string) => {
       const storedId = get(idField).trim()
       if (storedId) return storedId
@@ -3578,20 +3642,23 @@ function FinanceApp() {
     setConversionError('')
     setNoteMessage(null)
     setNewNoteType(type.value)
-    setNewNoteSetting(findSettingId(destinationMenu, 'trDestination_id', 'trDestination'))
+    setNewNoteSetting(isAdjustment
+      ? findSettingId(destinationMenu, 'trEvent_id', 'trEvent') || findSettingId(destinationMenu, 'trDestination_id', 'trDestination')
+      : findSettingId(destinationMenu, 'trDestination_id', 'trDestination'))
     setNewNoteDate(date)
     setNewNoteValue(inputAmount('trValue_Dest', destinationSign))
-    setNewNoteCurrency(type.value === 'METER_INDEX' ? get('trCurrency_Dest').trim() : get('trCurrency_Dest').trim().toUpperCase())
-    setNewNoteAccount(isBudget ? '' : findSettingId(settingsMenuValues.accounts, 'trSource_id', 'trSource'))
-    setNewNoteAccountValue(isBudget ? '0' : inputAmount('trValue', -destinationSign))
-    setNewNoteAccountCurrency(isBudget ? '' : get('trCurrency').trim().toUpperCase())
+    setNewNoteCurrency(get('trCurrency').trim())
+    setNewNoteAccount(isBudget || isAdjustment ? '' : findSettingId(settingsMenuValues.accounts, 'trSource_id', 'trSource'))
+    setNewNoteAccountValue(isBudget || isAdjustment ? '0' : inputAmount('trValue', -destinationSign))
+    setNewNoteAccountCurrency(isBudget || isAdjustment ? '' : get('trCurrency').trim().toUpperCase())
     setNewNoteDescription(get('trDescription'))
-    setNewNoteEvent(findSettingId(settingsMenuValues.events, 'trEvent_id', 'trEvent'))
+    setNewNoteEvent(isAdjustment ? '' : findSettingId(settingsMenuValues.events, 'trEvent_id', 'trEvent'))
     setEditingTransactionId(mode === 'edit' ? id : null)
     setActiveMenu('new-note')
   }
 
   const resetNoteForm = () => {
+    setStoredNoteConversions(null)
     skipAutoConvertRef.current = false
     accountValueEditRef.current = 0
     setEditingTransactionId(null)
@@ -3634,10 +3701,10 @@ function FinanceApp() {
     const noteType = selectedNewNoteType
     if (!noteType) return fail('Alege tipul notei.')
     if (!isRemoteSource) return fail('Create functioneaza doar cu sursa remote (API).')
-    if (noteType.value === 'ASSET_ADJ') return fail('ASSET_ADJ nu este inca suportat la Create.')
     if (!newNoteSetting) return fail('Alege valoarea din prima lista.')
     if (!newNoteDate) return fail('Alege data.')
     const isBudget = isBudgetNoteType(noteType.value)
+    const isAdjustment = noteType.value === 'ASSET_ADJ'
     const isMeter = noteType.value === 'METER_INDEX'
     const value1 = parseAmount(newNoteValue)
     if (value1 === null || (isMeter ? value1 < 0 : value1 === 0)) {
@@ -3648,14 +3715,14 @@ function FinanceApp() {
       return fail('Alege un meter valid cu unitate de masura.')
     }
     if (!isMeter && !effectiveNoteCurrency) return fail('Alege moneda.')
-    const value2 = isBudget ? value1 : parseAmount(newNoteAccountValue)
-    if (!isBudget && !isMeter) {
+    const value2 = isBudget || isAdjustment ? value1 : parseAmount(newNoteAccountValue)
+    if (!isBudget && !isAdjustment && !isMeter) {
       if (!newNoteAccount) return fail('Alege contul (My account).')
       if (value2 === null || value2 === 0) return fail('Introdu o valoare valida pentru contul meu.')
       if (!newNoteAccountCurrency) return fail('Alege moneda contului.')
     }
     if (!isMeter && value2 === null) return fail('Introdu o valoare valida pentru contul meu.')
-    const currency2 = isBudget ? effectiveNoteCurrency : newNoteAccountCurrency
+    const currency2 = isBudget || isAdjustment ? effectiveNoteCurrency : newNoteAccountCurrency
     const baseCode = currencyLabel(settingsMenuValues.basecurrency, '')
     const refCode = currencyLabel(settingsMenuValues.referencecurrency, '')
     const dateMatch = newNoteDate.match(/^(\d{4})-(\d{2})-(\d{2})$/)
@@ -3683,21 +3750,25 @@ function FinanceApp() {
       const rateDate = isBudget && newNoteDate > currentDate ? currentDate : newNoteDate
       const convert = async (amount: number, currency: string, target: string) =>
         amount * (await currencyMultiplier(cache, 'remote', generation, currency, target, rateDate, fixerKey, transactionCurrencies)).multiplier
+      const savedDest = storedConversionValues(storedDestination)
+      const savedSource = storedConversionValues(storedSource)
       const [dest, source] = await Promise.all([
-        Promise.all([convert(value1, effectiveNoteCurrency, baseCode), convert(value1, effectiveNoteCurrency, refCode)]),
-        Promise.all([convert(value2!, currency2, baseCode), convert(value2!, currency2, refCode)]),
+        savedDest ? Promise.resolve([savedDest.base, savedDest.ref])
+          : Promise.all([convert(value1, effectiveNoteCurrency, baseCode), convert(value1, effectiveNoteCurrency, refCode)]),
+        savedSource ? Promise.resolve([savedSource.base, savedSource.ref])
+          : Promise.all([convert(value2!, currency2, baseCode), convert(value2!, currency2, refCode)]),
       ])
       const sourceAccountEntry = settingsMenuValues.accounts.find((entry) => String(entry.id) === newNoteAccount)
-      const destinationSettings = settingsMenuValues[noteType.settingsKey]
+      const destinationSettings = isAdjustment ? [...settingsMenuValues.fix, ...settingsMenuValues.financial] : settingsMenuValues[noteType.settingsKey]
       const destinationSettingEntry = destinationSettings.find((entry) => String(entry.id) === newNoteSetting)
       const eventEntry = settingsMenuValues.events.find((entry) => String(entry.id) === newNoteEvent)
       if (!destinationSettingEntry?.id || !Number.isSafeInteger(destinationSettingEntry.id)) {
         return fail('Setarea selectata pentru destinatie nu are un ID valid. Reincarca setarile si incearca din nou.')
       }
-      if (!isBudget && (!sourceAccountEntry?.id || !Number.isSafeInteger(sourceAccountEntry.id))) {
+      if (!isBudget && !isAdjustment && (!sourceAccountEntry?.id || !Number.isSafeInteger(sourceAccountEntry.id))) {
         return fail('Contul selectat nu are un ID valid. Reincarca setarile si incearca din nou.')
       }
-      if (newNoteEvent && (!eventEntry?.id || !Number.isSafeInteger(eventEntry.id))) {
+      if (!isAdjustment && newNoteEvent && (!eventEntry?.id || !Number.isSafeInteger(eventEntry.id))) {
         return fail('Evenimentul selectat nu are un ID valid. Reincarca setarile si incearca din nou.')
       }
 
@@ -3705,16 +3776,24 @@ function FinanceApp() {
         trDate: String(dateMs),
         ...storedNoteType(noteType.value),
         trDescription: newNoteDescription,
-        trEvent_id: eventEntry?.id ? String(eventEntry.id) : '',
+        trEvent_id: isAdjustment ? String(destinationSettingEntry.id) : eventEntry?.id ? String(eventEntry.id) : '',
         trOwner: 'own',
           boRemindMe: '0',
-        boAssetFlag: '0',
+        boAssetFlag: isAdjustment ? '1' : '0',
         trDestination_id: String(destinationSettingEntry.id),
         ...noteTransactionAmounts(noteType.value, value1, isBudget ? value1 : value2!,
           dest[0], dest[1], isBudget ? dest[0] : source[0], isBudget ? dest[1] : source[1]),
         trCurrency_Dest: effectiveNoteCurrency,
-        trSource_id: !isBudget && sourceAccountEntry?.id ? String(sourceAccountEntry.id) : '',
+        trSource_id: !isBudget && !isAdjustment && sourceAccountEntry?.id ? String(sourceAccountEntry.id) : '',
         trCurrency: currency2,
+      }
+      if (savedDest && storedDestination) {
+        fields.trValueBase_Dest = storedDestination.base
+        fields.trValueRef_Dest = storedDestination.ref
+      }
+      if (savedSource && storedSource) {
+        fields.trValueBase = storedSource.base
+        fields.trValueRef = storedSource.ref
       }
       if (isBudget) {
         fields.trSubType = noteType.value === 'BUDGET_INCOME' ? 'INCOME' : 'EXPENSE'
@@ -5039,14 +5118,13 @@ function FinanceApp() {
         Description: settingsEditDraft.description.trim(),
         Type: typeValue,
         subType,
-        ...(settingsEditDraft.type === 'meters' ? { Currency: settingsEditDraft.currency.trim() } : {}),
+        Currency: settingsEditDraft.currency.trim(),
       }
       if (editingSetting.mode === 'edit') {
         await updateSettingDetails(editingSetting.id!, editableFields)
       } else {
         await addSetting({
           ...editableFields,
-          Currency: settingsEditDraft.type === 'meters' ? settingsEditDraft.currency.trim() : editingSetting.currency,
           boEnabled: editingSetting.boEnabled ? '1' : '0',
         })
         if (generation === dbGenerationRef.current) {
@@ -5067,9 +5145,7 @@ function FinanceApp() {
           name,
           description: settingsEditDraft.description.trim(),
           subType,
-          currency: editingSetting.mode === 'edit' && settingsEditDraft.type === 'meters'
-            ? settingsEditDraft.currency.trim()
-            : idMatches[0].currency,
+          currency: settingsEditDraft.currency.trim(),
         }
         setSettingsMenuValues((previousValues) => {
           const nextValues = { ...previousValues }
@@ -5619,7 +5695,7 @@ function FinanceApp() {
                   setNewNoteSetting('')
                   setNewNoteCurrency(nextType?.settingsKey === 'meters'
                     ? ''
-                    : nextType && !['accounts', 'partner_accounts', 'incomes'].includes(nextType.settingsKey) ? referenceCurrency : '')
+                    : nextType && !['accounts', 'partner_accounts', 'incomes', 'fix'].includes(nextType.settingsKey) ? referenceCurrency : '')
                   setNewNoteAccount('')
                   setNewNoteAccountValue('0')
                   setNewNoteAccountCurrency('')
@@ -5713,6 +5789,7 @@ function FinanceApp() {
                 {!isMeterIndex && (
                   <CurrencyConversionPreview
                     amount={newNoteValue}
+                    storedValues={storedConversionValues(storedDestination)}
                     day={conversionDate}
                     fixerKey={fixerKey}
                     transactionCurrencies={transactionCurrencies}
@@ -5795,6 +5872,7 @@ function FinanceApp() {
                     </div>
                     <CurrencyConversionPreview
                       amount={newNoteAccountValue}
+                      storedValues={storedConversionValues(storedSource)}
                       day={conversionDate}
                       fixerKey={fixerKey}
                       transactionCurrencies={transactionCurrencies}
@@ -5836,7 +5914,7 @@ function FinanceApp() {
                   onChange={(event) => setNewNoteDescription(event.target.value)}
                   style={{ boxSizing: 'border-box', width: '100%', padding: '8px 10px', resize: 'vertical' }}
                 />
-                {!isMeterIndex && (
+                {!isMeterIndex && !isAssetAdjustment && (
                   <>
                     <div style={{ fontSize: '13px', textAlign: 'left' }}>on the occasion of</div>
                     <select
@@ -6015,7 +6093,11 @@ function FinanceApp() {
           <AssetsWidget
             isRemote={isRemoteSource}
             currencies={currencies}
+            fixerKey={fixerKey}
+            accounts={settingsMenuValues.accounts}
             assets={[...settingsMenuValues.fix, ...settingsMenuValues.financial]}
+            partners={settingsMenuValues.partner_accounts}
+            generation={dbGeneration}
           />
         )}        {activeMenu === 'sankey' && (
           <SankeyWidget
@@ -6201,7 +6283,7 @@ function FinanceApp() {
               </div>
             )}
 
-            {dbFileName && hasTransactionsTable && availableTrTypes.length > 0 && (
+            {dbFileName && hasTransactionsTable && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                 <label htmlFor='tr-type-filter'>Filtru trType:</label>
                 <select
@@ -6221,7 +6303,7 @@ function FinanceApp() {
                   }}
                 >
                   <option value='all'>Toate</option>
-                  {availableTrTypes.map((typeValue) => (
+                  {[...new Set([...availableTrTypes, 'ASSET_ADJ'])].map((typeValue) => (
                     <option key={typeValue} value={typeValue}>
                       {typeValue}
                     </option>
@@ -6722,7 +6804,9 @@ function FinanceApp() {
                             style={{
                               borderBottom: '1px solid #f0f0f0',
                               padding: '8px',
-                              whiteSpace: 'nowrap',
+                              whiteSpace: cellIndex === 5 ? 'normal' : 'nowrap',
+                              overflowWrap: cellIndex === 5 ? 'anywhere' : undefined,
+                              maxWidth: cellIndex === 5 ? '320px' : undefined,
                               textAlign: cellIndex === 6 ? 'right' : 'left',
                             }}
                           >
@@ -7071,7 +7155,7 @@ function FinanceApp() {
                 <span>Type</span>
                 <select value={settingsEditDraft.type} onChange={(event) => setSettingsEditDraft((draft) => {
                   const type = event.target.value as SettingsSubmenuKey
-                  return { ...draft, type, subType: '', currency: type === 'meters' && draft.type !== 'meters' ? '' : draft.currency }
+                  return { ...draft, type, subType: '', currency: (type === 'meters') !== (draft.type === 'meters') ? '' : draft.currency }
                 })}>
                   {SETTINGS_SUBMENUS.map((submenu) => <option key={submenu.key} value={submenu.key}>{submenu.label}</option>)}
                 </select>
@@ -7084,7 +7168,8 @@ function FinanceApp() {
                     return {
                       ...draft,
                       subType,
-                      currency: draft.type === 'meters' ? METER_CURRENCY_BY_SUBTYPE[subType] ?? '' : draft.currency,
+                      currency: draft.type === 'meters' ? METER_CURRENCY_BY_SUBTYPE[subType] ?? ''
+                        : draft.type === 'currencies' && subType === 'ISO_CURRENCY' && !ISO_CURRENCY_CODES.includes(draft.currency) ? '' : draft.currency,
                     }
                   })}>
                     <option value=''>Select subtype...</option>
@@ -7095,7 +7180,7 @@ function FinanceApp() {
                   <input value={settingsEditDraft.subType} onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, subType: event.target.value }))} />
                 )}
               </label>
-              {settingsEditDraft.type === 'meters' && (
+              {settingsEditDraft.type === 'meters' ? (
                 <label>
                   <span>Unit of measure (Currency)</span>
                   <input
@@ -7110,6 +7195,28 @@ function FinanceApp() {
                     placeholder='m³, kWh, km, day'
                     required
                   />
+                </label>
+              ) : (
+                <label>
+                  <span>Currency</span>
+                  {settingsEditDraft.type === 'currencies' && settingsEditDraft.subType === 'OWN' ? (
+                    <input
+                      value={settingsEditDraft.currency}
+                      onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, currency: event.target.value }))}
+                      placeholder='Enter your currency code'
+                    />
+                  ) : (
+                  <select
+                    value={settingsEditDraft.currency}
+                    onChange={(event) => setSettingsEditDraft((draft) => ({ ...draft, currency: event.target.value }))}
+                  >
+                    <option value=''>Select currency...</option>
+                    {settingsEditDraft.currency && !settingsCurrencyOptions.includes(settingsEditDraft.currency) && (
+                      <option value={settingsEditDraft.currency}>{settingsEditDraft.currency}</option>
+                    )}
+                    {settingsCurrencyOptions.map((currency) => <option key={currency} value={currency}>{currency}</option>)}
+                  </select>
+                  )}
                 </label>
               )}
               <div className='settings-edit-actions'>

@@ -1158,6 +1158,9 @@ code {
 .monthly-widget__note--error { color: #b00020; }
 .monthly-widget__rows { display: grid; gap: 12px; transition: opacity 0.15s; }
 .monthly-widget__rows--loading { opacity: 0.5; }
+.wealth-summary-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%; padding: 12px; border: 1px solid #d9dde3; border-radius: 8px; background: #fff; color: #111; text-align: left; cursor: pointer; }
+.wealth-summary-row[aria-pressed='true'] { border-color: #2563eb; background: #e8f0ff; }
+.wealth-summary-row strong { text-align: right; }
 .monthly-row { display: grid; gap: 4px; }
 .monthly-row__label { font-weight: 600; text-align: left; }
 .monthly-row__bars { display: grid; gap: 4px; }

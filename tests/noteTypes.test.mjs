@@ -15,6 +15,20 @@ before(async () => {
 
 after(async () => { await server?.close() })
 
+test('asset adjustments preserve their type and signed destination amounts', () => {
+  assert.deepEqual(storedNoteType('ASSET_ADJ'), { trType: 'ASSET_ADJ', internalNote: '0' })
+  assert.equal(formNoteType('ASSET_ADJ', '0'), 'ASSET_ADJ')
+  for (const value of [100, -100]) {
+    const fields = noteTransactionAmounts('ASSET_ADJ', value, value, value * 2, value * 3, value * 2, value * 3)
+    assert.equal(Number(fields.trValue_Dest), value)
+    assert.equal(Number(fields.trValue), -value)
+    assert.equal(Number(fields.trValueBase_Dest), value * 2)
+    assert.equal(Number(fields.trValueRef_Dest), value * 3)
+    assert.equal(Number(fields.trValueBase), -value * 2)
+    assert.equal(Number(fields.trValueRef), -value * 3)
+  }
+})
+
 test('internal transfers round-trip through the stored LEND/LOAN types', () => {
   for (const [form, trType, destinationSign] of [['GIVEN_TO', 'LEND', 1], ['RECEIVED_FROM', 'LOAN', -1]]) {
     const stored = storedNoteType(form)
