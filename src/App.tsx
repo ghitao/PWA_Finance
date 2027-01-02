@@ -5696,7 +5696,7 @@ function FinanceApp() {
 
         {activeMenu === 'fixer-log' && <FixerLogView />}
         {activeMenu === 'new-note' && (
-          <div style={{ display: 'grid', gap: '16px', maxWidth: '480px' }}>
+          <div className='new-note-form' style={{ display: 'grid', gap: '16px', maxWidth: '480px' }}>
             <label style={{ display: 'grid', gap: '6px' }}>
               <select
                 aria-label='Type'
