@@ -1,5 +1,6 @@
 import { type ChangeEvent, type FormEvent, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
+import { AddBill } from './AddBill'
 import { formatAmountInput, noteDestinationSign, noteTransactionAmounts, parseAmount, serializeAmount } from './amount'
 import { formNoteType, storedNoteType } from './noteTypes'
 import { unchangedNoteConversion, storedConversionValues, type StoredNoteConversion } from './noteConversions'
@@ -55,9 +56,10 @@ declare const __BUILD_DATE__: string
 declare const __GIT_COMMIT__: string
 declare const __GIT_DIRTY__: boolean
 
-type MenuItem = 'dashboard' | 'assets' | 'comenzi' | 'tranzactii' | 'expenses' | 'budget' | 'meters' | 'setari' | 'new-note' | 'fixer-log' | 'history' | 'sankey'
+type MenuItem = 'dashboard' | 'assets' | 'comenzi' | 'tranzactii' | 'expenses' | 'budget' | 'meters' | 'setari' | 'new-note' | 'add-bill' | 'fixer-log' | 'history' | 'sankey'
 const MENU_TITLES: Record<MenuItem, string> = {
   'new-note': 'New Note',
+  'add-bill': 'Add Bill',
   dashboard: 'Dashboard',
   tranzactii: 'Transactions',
   expenses: 'Expenses',
@@ -5318,6 +5320,24 @@ function FinanceApp() {
               </button>
 
               <button
+                type='button'
+                onClick={() => {
+                  setActiveMenu('add-bill')
+                  setIsCommandsOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '8px 10px',
+                  border: 'none',
+                  borderRadius: '6px',
+                  background: activeMenu === 'add-bill' ? '#e8f0ff' : 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                Add Bill
+              </button>
+
+              <button
                 onClick={() => {
                   setActiveMenu('dashboard')
                   setIsCommandsOpen(false)
@@ -5695,6 +5715,7 @@ function FinanceApp() {
         )}
 
         {activeMenu === 'fixer-log' && <FixerLogView />}
+        {activeMenu === 'add-bill' && <AddBill />}
         {activeMenu === 'new-note' && (
           <div className='new-note-form' style={{ display: 'grid', gap: '16px', maxWidth: '480px' }}>
             <label style={{ display: 'grid', gap: '6px' }}>

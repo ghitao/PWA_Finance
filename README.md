@@ -1,5 +1,9 @@
 # React + TypeScript + Vite
 
+## Add Bill upload
+
+Add Bill sends authenticated multipart requests with `action=uploadBill`, `file`, and `message` to `VITE_BILL_UPLOAD_URL`. When unset, it uses the configured `VITE_DB_API_URL` (or its default db-api URL). The receiving endpoint must support this action and multipart requests. Only images wider than 1600 pixels are resized and converted to JPEG at quality 0.82; smaller images are sent unchanged. No file-size threshold is configured.
+
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
 
 Currently, two official plugins are available:

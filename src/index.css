@@ -556,6 +556,41 @@ code {
   width: fit-content;
 }
 
+.add-bill-form {
+  display: grid;
+  gap: 16px;
+  max-width: 480px;
+  text-align: left;
+}
+
+.add-bill-form label {
+  display: grid;
+  gap: 6px;
+}
+
+.add-bill-form input,
+.add-bill-form textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+}
+
+.add-bill-form button {
+  width: fit-content;
+  padding: 8px 12px;
+}
+
+.add-bill-preview {
+  max-width: 100%;
+  max-height: 400px;
+  object-fit: contain;
+  justify-self: start;
+}
+
+.add-bill-error { color: #b42318; }
+.add-bill-response { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 @media (max-width: 768px) {
   :root {
     font-size: 14px;
@@ -650,6 +685,11 @@ code {
   .finance-panel .new-note-form input,
   .finance-panel .new-note-form select,
   .finance-panel .new-note-form textarea {
+    font-size: 16px;
+  }
+
+  .finance-panel .add-bill-form input,
+  .finance-panel .add-bill-form textarea {
     font-size: 16px;
   }
 
