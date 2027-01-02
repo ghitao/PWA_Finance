@@ -637,7 +637,10 @@ function PeriodTotalsWidget({
   const savedBase = Math.abs(totals?.income.base ?? 0) - Math.abs(totals?.expense.base ?? 0)
   const savedRef = Math.abs(totals?.income.ref ?? 0) - Math.abs(totals?.expense.ref ?? 0)
   const isOverspent = savedBase < 0
-  const maxBase = Math.max(1, Math.abs(savedBase), ...PERIOD_ROWS.map((row) => Math.abs(totals?.[row.key].base ?? 0)))
+  const creditBase = totals?.credit.base ?? 0
+  const creditRef = totals?.credit.ref ?? 0
+  const creditLabel = creditBase < 0 ? 'Credit Returned' : 'Credit Taken'
+  const maxBase = Math.max(1, Math.abs(savedBase), Math.abs(creditBase), ...PERIOD_ROWS.map((row) => Math.abs(totals?.[row.key].base ?? 0)))
   return (
     <div className='monthly-widget'>
       <div className='monthly-widget__header'>
@@ -675,6 +678,14 @@ function PeriodTotalsWidget({
               <div className={`monthly-bar__fill monthly-bar__fill--${isOverspent ? 'expense' : 'saved'}`} style={{ width: `${(Math.abs(savedBase) / maxBase) * 100}%` }} />
               <span className='monthly-bar__value'>
                 {isOverspent ? 'Overspent' : 'Saved'}: {PERIOD_TOTAL_FORMATTER.format(savedBase)} {currencies.base} / {PERIOD_TOTAL_FORMATTER.format(savedRef)} {currencies.ref}
+              </span>
+            </div>
+          </div>
+          <div className='monthly-row'>
+            <div className='monthly-bar'>
+              <div className={`monthly-bar__fill monthly-bar__fill--${creditBase < 0 ? 'income' : 'credit-returned'}`} style={{ width: `${(Math.abs(creditBase) / maxBase) * 100}%` }} />
+              <span className='monthly-bar__value'>
+                {creditLabel}: {PERIOD_TOTAL_FORMATTER.format(Math.abs(creditBase))} {currencies.base} / {PERIOD_TOTAL_FORMATTER.format(Math.abs(creditRef))} {currencies.ref}
               </span>
             </div>
           </div>

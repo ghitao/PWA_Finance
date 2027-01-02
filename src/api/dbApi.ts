@@ -1343,7 +1343,9 @@ function buildTransactionsPreview(
 // ---------- dashboard: monthly totals ----------
 
 export type MonthlyTotalsKey = 'income' | 'expense' | 'budget'
-export type MonthlyTotals = Record<MonthlyTotalsKey, { base: number; ref: number }>
+export type MonthlyTotals = Record<MonthlyTotalsKey, { base: number; ref: number }> & {
+  credit: { base: number; ref: number }
+}
 
 const MONTHLY_TYPES: Array<{ key: MonthlyTotalsKey; trType: string }> = [
   { key: 'income', trType: 'INCOME' },
@@ -1366,6 +1368,21 @@ async function getPeriodTotals(start: Date, end: Date, includeAssetExpenses: boo
     income: { base: 0, ref: 0 },
     expense: { base: 0, ref: 0 },
     budget: { base: 0, ref: 0 },
+    credit: { base: 0, ref: 0 },
+  }
+  const creditResult = await getDashboardItemsPage({
+    table: 'transactions',
+    filters: { ...(filters ?? {}), internalNote: '0', trType: ['LEND', 'LOAN'] },
+    startDate: String(start.getTime()),
+    endDate: String(end.getTime()),
+    groupBy: 'trType',
+    sumBy: ['trValueBase', 'trValueRef'],
+  })
+  for (const row of creditResult.rows) {
+    const type = toText(getField(row, 'trType')).trim().toUpperCase()
+    if (type !== 'LEND' && type !== 'LOAN') continue
+    totals.credit.base += toNumber(getField(row, 'sum_trValueBase', 'trValueBase'))
+    totals.credit.ref += toNumber(getField(row, 'sum_trValueRef', 'trValueRef'))
   }
   for (const row of result.rows) {
     const type = toText(getField(row, 'trType')).trim().toUpperCase()
