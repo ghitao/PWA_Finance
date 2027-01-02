@@ -12,6 +12,7 @@ import { getFixerLog, subscribeFixerLog } from './api/fixerLog'
 import { authClient } from './lib/auth'
 import {
   clearRemoteDbCache,
+  clearRemoteTransactionPageCache,
   DB_API_URL,
   getAccountTotals,
   getBudgetDestinationTotals,
@@ -6635,6 +6636,24 @@ function FinanceApp() {
               <h2>Transactions</h2>
             {dbFileName && hasTransactionsTable && (
               <div className='transactions-pagination'>
+                <button
+                  type='button'
+                  onClick={() => {
+                    if (isRemoteSource) clearRemoteTransactionPageCache()
+                    void handleTransactionsPageChange(transactionsOffset, () => true, true)
+                  }}
+                  disabled={isTransactionsLoading}
+                  aria-label='Reîncarcă tranzacțiile'
+                  style={{
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    border: '1px solid #ccc',
+                    background: isTransactionsLoading ? '#f2f2f2' : '#fff',
+                    cursor: isTransactionsLoading ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  Reîncarcă
+                </button>
                 <button
                   onClick={() => handleTransactionsPageChange(Math.max(0, transactionsOffset - transactionsPageSize))}
                   disabled={!canGoPrev || isTransactionsLoading}

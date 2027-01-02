@@ -638,6 +638,11 @@ export function clearRemoteDbCache(): void {
   clearDashboardCache()
 }
 
+/** Clears only cached transaction pages, preserving settings and dashboard data. */
+export function clearRemoteTransactionPageCache(): void {
+  cache.transactionsByRequest.clear()
+}
+
 
 /** Loads every page of a table (used for small tables like settings). */
 async function getAllItems(request: Omit<GetItemsRequest, 'page' | 'limit'>): Promise<ApiRow[]> {

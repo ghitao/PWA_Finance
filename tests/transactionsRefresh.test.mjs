@@ -37,6 +37,7 @@ test('refreshes previously cached transaction pages after creating a note', asyn
   assert.equal(pageReads, 2)
 })
 
+
 test('sums the complete filtered transaction set when the API omits aggregate totals', async () => {
   const rows = Array.from({ length: 12 }, (_, index) => ({
     id: index + 1,
